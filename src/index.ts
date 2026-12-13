@@ -252,6 +252,7 @@ function corsHeaders(origin: string | null, suffix: string): Record<string, stri
   }
   return {
     "Access-Control-Allow-Origin": allow,
+    "Access-Control-Allow-Credentials": "true",
     "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, Authorization",
     Vary: "Origin",
