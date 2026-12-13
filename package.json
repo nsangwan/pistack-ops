@@ -1,0 +1,21 @@
+{
+  "name": "pistack-ops",
+  "version": "1.0.0",
+  "private": true,
+  "description": "PiStack Central Telemetry, Contextual Friction, Funnel & Self-Healing Spine (ops.preps.in)",
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "types": "wrangler types --strict-vars=false",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "deploy": "wrangler deploy"
+  },
+  "devDependencies": {
+    "@cloudflare/vitest-plugin": "1.11.1",
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3",
+    "vitest": "^5.1.2",
+    "wrangler": "4.172.1"
+  }
+}

@@ -1,0 +1,48 @@
+const EMAIL_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
+const BEARER_RE = /\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/-]+=*/gi;
+const SECRET_RE = /\b(sk|pk|polar|whsec|ghp|apify_api)_[A-Za-z0-9_-]{8,}\b/gi;
+const IBAN_RE = /\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b/g;
+const LONG_DIGITS_RE = /\b\d{7,}\b/g;
+
+export function scrubPii(input: string | undefined | null, maxLen = 600): string {
+  if (!input) return "";
+  return input
+    .replace(BEARER_RE, "$1 [REDACTED_TOKEN]")
+    .replace(SECRET_RE, "[REDACTED_KEY]")
+    .replace(EMAIL_RE, "[REDACTED_EMAIL]")
+    .replace(IBAN_RE, "[REDACTED_IBAN]")
+    .replace(LONG_DIGITS_RE, "[REDACTED_NUM]")
+    .slice(0, maxLen);
+}
+
+const BOT_UA_RE =
+  /bot|crawl|spider|slurp|bingpreview|headless|curl|wget|python-urllib|pistackverifier|uptimerobot|lighthouse|gtmetrix|facebookexternalhit|twitterbot|linkedinbot|claudebot|gptbot|oai-searchbot|perplexitybot/i;
+
+export function classifyBot(userAgent: string | null): boolean {
+  if (!userAgent || userAgent.trim().length < 8) return true;
+  return BOT_UA_RE.test(userAgent);
+}
+
+export function normalizeAppSlug(raw: string | undefined | null): string | null {
+  if (!raw) return null;
+  const cleaned = raw.trim().toLowerCase();
+  if (!/^[a-z0-9-]{2,36}$/.test(cleaned)) return null;
+  return cleaned;
+}
+
+export async function sha256Hex(text: string): Promise<string> {
+  const bytes = new TextEncoder().encode(text);
+  const digest = await crypto.subtle.digest("SHA-256", bytes);
+  return Array.from(new Uint8Array(digest))
+    .map((b) => b.toString(16).padStart(2, "0"))
+    .join("")
+    .slice(0, 24);
+}
+
+export async function timingSafeMatch(provided: string | null, expected: string | undefined): Promise<boolean> {
+  if (!provided || !expected) return false;
+  const enc = new TextEncoder();
+  const a = await crypto.subtle.digest("SHA-256", enc.encode(provided));
+  const b = await crypto.subtle.digest("SHA-256", enc.encode(expected));
+  return crypto.subtle.timingSafeEqual(a, b);
+}

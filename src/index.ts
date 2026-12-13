@@ -1,0 +1,597 @@
+import { DurableObject } from "cloudflare:workers";
+import { classifyBot, normalizeAppSlug, scrubPii, sha256Hex, timingSafeMatch } from "./scrub";
+
+export const KNOWN_APPS = [
+  "clearinvoice-eu",
+  "clearrecon",
+  "agentready",
+  "clearapprove-monday",
+  "clearintake-monday",
+  "clearcast-monday",
+  "clearsync-importer",
+  "pistack-site",
+] as const;
+
+export type IngestEvent = {
+  app: string;
+  kind: "error" | "friction" | "funnel";
+  route?: string;
+  stage?: string;
+  rule?: string;
+  category?: string;
+  errorName?: string;
+  message?: string;
+  stack?: string;
+  context?: string;
+  referrer?: string;
+  isBot?: boolean;
+};
+
+type ErrorRow = {
+  fingerprint: string;
+  route: string;
+  error_name: string;
+  message: string;
+  sample_stack: string;
+  sample_context: string;
+  status: string;
+  count: number;
+  first_seen: string;
+  last_seen: string;
+};
+
+type FrictionRow = {
+  rule_key: string;
+  route: string;
+  category: string;
+  detail: string;
+  count: number;
+  last_context: string;
+  last_seen: string;
+};
+
+type FunnelRow = {
+  day: string;
+  stage: string;
+  is_bot: number;
+  route: string;
+  referrer_host: string;
+  count: number;
+};
+
+export type AppDigest = {
+  app: string;
+  openErrors: ErrorRow[];
+  topFriction: FrictionRow[];
+  humanFunnel: Record<string, number>;
+  botHits: number;
+  topReferrers: Array<{ host: string; count: number }>;
+};
+
+export class OpsTelemetryDO extends DurableObject<Env> {
+  constructor(ctx: DurableObjectState, env: Env) {
+    super(ctx, env);
+    ctx.blockConcurrencyWhile(async () => {
+      this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS error_groups (
+          fingerprint TEXT PRIMARY KEY,
+          route TEXT NOT NULL,
+          error_name TEXT NOT NULL,
+          message TEXT NOT NULL,
+          sample_stack TEXT NOT NULL,
+          sample_context TEXT NOT NULL,
+          status TEXT NOT NULL DEFAULT 'open',
+          count INTEGER NOT NULL DEFAULT 1,
+          first_seen TEXT NOT NULL,
+          last_seen TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS friction_events (
+          rule_key TEXT PRIMARY KEY,
+          route TEXT NOT NULL,
+          category TEXT NOT NULL,
+          detail TEXT NOT NULL,
+          count INTEGER NOT NULL DEFAULT 1,
+          last_context TEXT NOT NULL,
+          last_seen TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS funnel_daily (
+          day TEXT NOT NULL,
+          stage TEXT NOT NULL,
+          is_bot INTEGER NOT NULL,
+          route TEXT NOT NULL,
+          referrer_host TEXT NOT NULL,
+          count INTEGER NOT NULL DEFAULT 1,
+          PRIMARY KEY (day, stage, is_bot, route, referrer_host)
+        );
+      `);
+    });
+  }
+
+  async recordEvent(evt: {
+    kind: "error" | "friction" | "funnel";
+    fingerprint?: string;
+    route: string;
+    stage?: string;
+    rule?: string;
+    category?: string;
+    errorName?: string;
+    message?: string;
+    stack?: string;
+    context?: string;
+    referrerHost?: string;
+    isBot: boolean;
+  }): Promise<{ ok: true }> {
+    const now = new Date().toISOString();
+    const day = now.slice(0, 10);
+
+    if (evt.kind === "error") {
+      const fp = evt.fingerprint || "err_unknown";
+      this.ctx.storage.sql.exec(
+        `INSERT INTO error_groups (fingerprint, route, error_name, message, sample_stack, sample_context, status, count, first_seen, last_seen)
+         VALUES (?, ?, ?, ?, ?, ?, 'open', 1, ?, ?)
+         ON CONFLICT(fingerprint) DO UPDATE SET
+           count = error_groups.count + 1,
+           status = 'open',
+           last_seen = excluded.last_seen,
+           sample_stack = CASE WHEN length(excluded.sample_stack) > 0 THEN excluded.sample_stack ELSE error_groups.sample_stack END,
+           sample_context = CASE WHEN length(excluded.sample_context) > 0 THEN excluded.sample_context ELSE error_groups.sample_context END`,
+        fp,
+        evt.route,
+        evt.errorName || "Error",
+        evt.message || "Unhandled error",
+        evt.stack || "",
+        evt.context || "",
+        now,
+        now
+      );
+      return { ok: true };
+    }
+
+    if (evt.kind === "friction") {
+      const key = `${evt.route}::${evt.rule || evt.category || "general"}`.slice(0, 140);
+      this.ctx.storage.sql.exec(
+        `INSERT INTO friction_events (rule_key, route, category, detail, count, last_context, last_seen)
+         VALUES (?, ?, ?, ?, 1, ?, ?)
+         ON CONFLICT(rule_key) DO UPDATE SET
+           count = friction_events.count + 1,
+           detail = excluded.detail,
+           last_context = CASE WHEN length(excluded.last_context) > 0 THEN excluded.last_context ELSE friction_events.last_context END,
+           last_seen = excluded.last_seen`,
+        key,
+        evt.route,
+        evt.category || "verifier_fail",
+        evt.message || evt.rule || "User friction observed",
+        evt.context || "",
+        now
+      );
+      return { ok: true };
+    }
+
+    const stage = (evt.stage || "pageview").slice(0, 48);
+    const refHost = (evt.referrerHost || "direct").slice(0, 80);
+    this.ctx.storage.sql.exec(
+      `INSERT INTO funnel_daily (day, stage, is_bot, route, referrer_host, count)
+       VALUES (?, ?, ?, ?, ?, 1)
+       ON CONFLICT(day, stage, is_bot, route, referrer_host) DO UPDATE SET
+         count = funnel_daily.count + 1`,
+      day,
+      stage,
+      evt.isBot ? 1 : 0,
+      evt.route,
+      refHost
+    );
+    return { ok: true };
+  }
+
+  async resolveError(fingerprint: string): Promise<{ resolved: boolean }> {
+    this.ctx.storage.sql.exec(
+      `UPDATE error_groups SET status = 'resolved' WHERE fingerprint = ?`,
+      fingerprint
+    );
+    return { resolved: true };
+  }
+
+  async getDigest(app: string, sinceDay: string): Promise<AppDigest> {
+    const openErrors = this.ctx.storage.sql
+      .exec<ErrorRow>(
+        `SELECT fingerprint, route, error_name, message, sample_stack, sample_context, status, count, first_seen, last_seen
+         FROM error_groups WHERE status = 'open' ORDER BY count DESC, last_seen DESC LIMIT 15`
+      )
+      .toArray();
+
+    const topFriction = this.ctx.storage.sql
+      .exec<FrictionRow>(
+        `SELECT rule_key, route, category, detail, count, last_context, last_seen
+         FROM friction_events ORDER BY count DESC, last_seen DESC LIMIT 15`
+      )
+      .toArray();
+
+    const funnelRows = this.ctx.storage.sql
+      .exec<FunnelRow>(
+        `SELECT day, stage, is_bot, route, referrer_host, count
+         FROM funnel_daily WHERE day >= ?`,
+        sinceDay
+      )
+      .toArray();
+
+    const humanFunnel: Record<string, number> = {};
+    const refCounts: Record<string, number> = {};
+    let botHits = 0;
+
+    for (const r of funnelRows) {
+      if (r.is_bot === 1) {
+        botHits += r.count;
+      } else {
+        humanFunnel[r.stage] = (humanFunnel[r.stage] || 0) + r.count;
+        if (r.referrer_host && r.referrer_host !== "direct") {
+          refCounts[r.referrer_host] = (refCounts[r.referrer_host] || 0) + r.count;
+        }
+      }
+    }
+
+    const topReferrers = Object.entries(refCounts)
+      .map(([host, count]) => ({ host, count }))
+      .sort((a, b) => b.count - a.count)
+      .slice(0, 8);
+
+    return { app, openErrors, topFriction, humanFunnel, botHits, topReferrers };
+  }
+}
+
+function corsHeaders(origin: string | null, suffix: string): Record<string, string> {
+  let allow = "https://pistack.preps.in";
+  if (origin) {
+    try {
+      const u = new URL(origin);
+      if (u.hostname === "preps.in" || u.hostname.endsWith(suffix)) {
+        allow = origin;
+      }
+    } catch {
+      // ignore invalid origin
+    }
+  }
+  return {
+    "Access-Control-Allow-Origin": allow,
+    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    Vary: "Origin",
+  };
+}
+
+function extractReferrerHost(raw: string | undefined): string {
+  if (!raw) return "direct";
+  try {
+    const h = new URL(raw).hostname.toLowerCase();
+    return h || "direct";
+  } catch {
+    return "direct";
+  }
+}
+
+const BEACON_JS = `(() => {
+  const script = document.currentScript || document.querySelector('script[data-app]');
+  const app = (script && script.getAttribute('data-app')) || location.hostname.split('.')[0] || 'pistack-site';
+  const endpoint = 'https://ops.preps.in/v1/beacon';
+  function send(payload) {
+    try {
+      const body = JSON.stringify(Object.assign({ app, route: location.pathname, referrer: document.referrer || '' }, payload));
+      if (navigator.sendBeacon) {
+        navigator.sendBeacon(endpoint, new Blob([body], { type: 'application/json' }));
+      } else {
+        fetch(endpoint, { method: 'POST', body, headers: { 'Content-Type': 'application/json' }, keepalive: true }).catch(() => {});
+      }
+    } catch (_) {}
+  }
+  send({ kind: 'funnel', stage: 'pageview' });
+  window.addEventListener('error', (e) => {
+    send({ kind: 'error', errorName: 'WindowError', message: String(e.message || 'Script error'), stack: String((e.error && e.error.stack) || e.filename || '') });
+  });
+  window.addEventListener('unhandledrejection', (e) => {
+    const r = e.reason;
+    send({ kind: 'error', errorName: 'UnhandledRejection', message: String((r && r.message) || r || 'Promise rejected'), stack: String((r && r.stack) || '') });
+  });
+  document.addEventListener('click', (e) => {
+    const el = e.target && e.target.closest ? e.target.closest('a,button') : null;
+    if (!el) return;
+    const href = el.getAttribute('href') || '';
+    if (href.includes('buy.polar.sh') || href.includes('/pricing') || el.hasAttribute('data-ops-upgrade')) {
+      send({ kind: 'funnel', stage: 'upgrade_click', context: href.slice(0, 120) });
+    }
+    if (el.hasAttribute('data-ops-report')) {
+      const rule = el.getAttribute('data-ops-rule') || 'user_flagged_issue';
+      const detail = el.getAttribute('data-ops-detail') || 'User flagged edge case for auto-fix';
+      send({ kind: 'friction', category: 'user_report', rule, message: detail });
+      el.textContent = 'Flagged for engineering auto-fix';
+      el.setAttribute('disabled', 'true');
+    }
+  }, { passive: true });
+  window.PiStackOps = {
+    track: (stage, context) => send({ kind: 'funnel', stage, context }),
+    friction: (rule, message, context) => send({ kind: 'friction', category: 'client_friction', rule, message, context }),
+    error: (errorName, message, stack) => send({ kind: 'error', errorName, message, stack })
+  };
+})();
+`;
+
+function esc(s: string): string {
+  return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+}
+
+function renderDashboardHtml(digests: AppDigest[], sinceDay: string): string {
+  const totalOpenErrors = digests.reduce((acc, d) => acc + d.openErrors.length, 0);
+  const totalHumanViews = digests.reduce((acc, d) => acc + (d.humanFunnel.pageview || 0), 0);
+  const totalRuns = digests.reduce(
+    (acc, d) => acc + (d.humanFunnel.real_run || 0) + (d.humanFunnel.sample_run || 0) + (d.humanFunnel.mcp_call || 0),
+    0
+  );
+  const totalUpgrades = digests.reduce((acc, d) => acc + (d.humanFunnel.upgrade_click || 0), 0);
+
+  const rows = digests
+    .map(
+      (d) => `<tr>
+        <th scope="row">${esc(d.app)}</th>
+        <td>${d.openErrors.length}</td>
+        <td>${d.topFriction.reduce((s, f) => s + f.count, 0)}</td>
+        <td>${d.humanFunnel.pageview || 0}</td>
+        <td>${(d.humanFunnel.real_run || 0) + (d.humanFunnel.sample_run || 0)}</td>
+        <td>${d.humanFunnel.mcp_call || 0}</td>
+        <td>${d.humanFunnel.upgrade_click || 0}</td>
+        <td>${d.humanFunnel.checkout_paid || 0}</td>
+        <td>${d.botHits}</td>
+      </tr>`
+    )
+    .join("");
+
+  const errorItems = digests
+    .flatMap((d) => d.openErrors.map((e) => ({ app: d.app, ...e })))
+    .map(
+      (e) => `<tr>
+        <td><code>${esc(e.app)}</code></td>
+        <td><code>${esc(e.fingerprint)}</code></td>
+        <td><code>${esc(e.route)}</code></td>
+        <td><strong>${esc(e.error_name)}:</strong> ${esc(e.message)}</td>
+        <td>${e.count}</td>
+        <td>${esc(e.last_seen.slice(0, 19))}Z</td>
+      </tr>`
+    )
+    .join("");
+
+  const frictionItems = digests
+    .flatMap((d) => d.topFriction.map((f) => ({ app: d.app, ...f })))
+    .slice(0, 20)
+    .map(
+      (f) => `<tr>
+        <td><code>${esc(f.app)}</code></td>
+        <td><code>${esc(f.rule_key)}</code></td>
+        <td>${esc(f.category)}</td>
+        <td>${esc(f.detail)}</td>
+        <td>${f.count}</td>
+      </tr>`
+    )
+    .join("");
+
+  return `<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PiStack Operations, Funnel &amp; Self-Healing Telemetry</title>
+  <meta name="robots" content="noindex, nofollow">
+  <style>
+    :root { --bg: #FAF9F5; --card: #FFFFFF; --ink: #111318; --muted: #4A5262; --line: #D8D5C8; --sig: #FFD400; }
+    * { box-sizing: border-box; }
+    body { margin: 0; font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; background: var(--bg); color: var(--ink); font-variant-numeric: tabular-nums; line-height: 1.5; }
+    .wrap { max-width: 76rem; margin: 0 auto; padding: 2rem 1.25rem 3rem; }
+    h1 { font-size: 1.75rem; margin: 0 0 0.35rem; letter-spacing: -0.02em; }
+    h2 { font-size: 1.2rem; margin: 2rem 0 0.65rem; }
+    p.sub { color: var(--muted); margin: 0 0 1.5rem; }
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: 0.9rem; margin-bottom: 1.5rem; }
+    .kpi { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 1rem 1.1rem; }
+    .kpi strong { display: block; font-size: 1.65rem; }
+    .kpi span { font-size: 0.86rem; color: var(--muted); }
+    .tbl-wrap { overflow-x: auto; background: var(--card); border: 1px solid var(--line); border-radius: 10px; }
+    table { width: 100%; border-collapse: collapse; font-size: 0.88rem; }
+    th, td { text-align: left; padding: 0.65rem 0.85rem; border-bottom: 1px solid var(--line); }
+    thead th { background: #F2F0E8; font-weight: 700; }
+    code { font-family: ui-monospace, SFMono-Regular, monospace; font-size: 0.84rem; }
+  </style>
+</head>
+<body>
+  <main class="wrap">
+    <h1>PiStack Live Telemetry, Funnel &amp; Self-Healing Spine</h1>
+    <p class="sub">Window since ${esc(sinceDay)} · PII-scrubbed sharded SQLite Durable Objects · JSON feed at <a href="/v1/digest"><code>/v1/digest</code></a></p>
+    <div class="kpis">
+      <div class="kpi"><strong>${totalOpenErrors}</strong><span>Open Error Groups</span></div>
+      <div class="kpi"><strong>${totalHumanViews}</strong><span>Human Pageviews</span></div>
+      <div class="kpi"><strong>${totalRuns}</strong><span>Tool &amp; MCP Invocations</span></div>
+      <div class="kpi"><strong>${totalUpgrades}</strong><span>Upgrade CTA Clicks</span></div>
+    </div>
+
+    <h2>Per-Product Funnel &amp; Health</h2>
+    <div class="tbl-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Product Shard</th>
+            <th>Open Errors</th>
+            <th>Friction Hits</th>
+            <th>Human Views</th>
+            <th>Tool Runs</th>
+            <th>MCP Calls</th>
+            <th>Upgrade Clicks</th>
+            <th>Paid Checkouts</th>
+            <th>Bot/Crawler Hits</th>
+          </tr>
+        </thead>
+        <tbody>${rows}</tbody>
+      </table>
+    </div>
+
+    <h2>Unresolved Runtime Errors (Self-Healing Queue)</h2>
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>App</th><th>Fingerprint</th><th>Route</th><th>Error</th><th>Count</th><th>Last Seen</th></tr></thead>
+        <tbody>${errorItems || '<tr><td colspan="6">Zero unresolved runtime errors across all shards.</td></tr>'}</tbody>
+      </table>
+    </div>
+
+    <h2>Top Contextual User Friction &amp; Verifier Rejections</h2>
+    <div class="tbl-wrap">
+      <table>
+        <thead><tr><th>App</th><th>Rule Key</th><th>Category</th><th>Detail</th><th>Count</th></tr></thead>
+        <tbody>${frictionItems || '<tr><td colspan="5">No friction events recorded in this window.</td></tr>'}</tbody>
+      </table>
+    </div>
+  </main>
+</body>
+</html>`;
+}
+
+export default {
+  async fetch(request: Request, env: Env): Promise<Response> {
+    const url = new URL(request.url);
+    const origin = request.headers.get("Origin");
+    const suffix = env.ALLOWED_ORIGIN_SUFFIX || ".preps.in";
+    const cors = corsHeaders(origin, suffix);
+
+    if (request.method === "OPTIONS") {
+      return new Response(null, { status: 204, headers: cors });
+    }
+
+    if (url.pathname === "/beacon.js") {
+      return new Response(BEACON_JS, {
+        status: 200,
+        headers: {
+          "Content-Type": "application/javascript; charset=utf-8",
+          "Cache-Control": "public, max-age=300",
+          "X-Content-Type-Options": "nosniff",
+          ...cors,
+        },
+      });
+    }
+
+    if ((url.pathname === "/v1/ingest" || url.pathname === "/v1/beacon") && request.method === "POST") {
+      const contentLen = Number(request.headers.get("Content-Length") || "0");
+      if (contentLen > 16384) {
+        return Response.json({ ok: false, error: "Payload too large" }, { status: 413, headers: cors });
+      }
+      let rawText: string;
+      try {
+        rawText = await request.text();
+      } catch {
+        return Response.json({ ok: false, error: "Unreadable body" }, { status: 400, headers: cors });
+      }
+      if (rawText.length > 16384) {
+        return Response.json({ ok: false, error: "Payload too large" }, { status: 413, headers: cors });
+      }
+
+      let body: IngestEvent;
+      try {
+        body = JSON.parse(rawText) as IngestEvent;
+      } catch {
+        return Response.json({ ok: false, error: "Invalid JSON" }, { status: 400, headers: cors });
+      }
+
+      const app = normalizeAppSlug(body.app);
+      if (!app || !["error", "friction", "funnel"].includes(body.kind)) {
+        return Response.json({ ok: false, error: "Invalid app or event kind" }, { status: 400, headers: cors });
+      }
+
+      const route = scrubPii(body.route || "/", 120) || "/";
+      const message = scrubPii(body.message, 400);
+      const stack = scrubPii(body.stack, 900);
+      const context = scrubPii(body.context, 500);
+      const errorName = scrubPii(body.errorName, 80);
+      const rule = scrubPii(body.rule, 80);
+      const category = scrubPii(body.category, 60);
+      const isBot = typeof body.isBot === "boolean" ? body.isBot : classifyBot(request.headers.get("User-Agent"));
+      const fingerprint =
+        body.kind === "error" ? await sha256Hex(`${app}::${route}::${errorName}::${message.slice(0, 120)}`) : undefined;
+
+      const stub = env.OPS_DO.getByName(app);
+      await stub.recordEvent({
+        kind: body.kind,
+        fingerprint,
+        route,
+        stage: body.stage,
+        rule,
+        category,
+        errorName,
+        message,
+        stack,
+        context,
+        referrerHost: extractReferrerHost(body.referrer || request.headers.get("Referer") || undefined),
+        isBot,
+      });
+
+      return Response.json({ ok: true, app, fingerprint }, { status: 202, headers: cors });
+    }
+
+    if (url.pathname === "/v1/resolve" && request.method === "POST") {
+      const adminSecret = Reflect.get(env, "OPS_ADMIN_TOKEN") as string | undefined;
+      const authHeader = request.headers.get("Authorization")?.replace(/^Bearer\s+/i, "") || null;
+      if (adminSecret && !(await timingSafeMatch(authHeader, adminSecret))) {
+        return Response.json({ ok: false, error: "Unauthorized" }, { status: 401, headers: cors });
+      }
+      const payload = (await request.json()) as { app?: string; fingerprint?: string };
+      const app = normalizeAppSlug(payload.app);
+      if (!app || !payload.fingerprint) {
+        return Response.json({ ok: false, error: "Missing app or fingerprint" }, { status: 400, headers: cors });
+      }
+      const stub = env.OPS_DO.getByName(app);
+      const res = await stub.resolveError(payload.fingerprint);
+      return Response.json({ ok: true, ...res }, { headers: cors });
+    }
+
+    if (url.pathname === "/v1/digest" || url.pathname === "/" || url.pathname === "/dashboard") {
+      const days = Math.min(Math.max(Number(url.searchParams.get("days") || "7"), 1), 30);
+      const sinceDay = new Date(Date.now() - (days - 1) * 86400_000).toISOString().slice(0, 10);
+      const extraApp = normalizeAppSlug(url.searchParams.get("app"));
+      const apps = Array.from(new Set([...KNOWN_APPS, ...(extraApp ? [extraApp] : [])]));
+
+      const digests = await Promise.all(
+        apps.map(async (app) => {
+          const stub = env.OPS_DO.getByName(app);
+          return stub.getDigest(app, sinceDay);
+        })
+      );
+
+      if (url.pathname === "/v1/digest") {
+        return Response.json(
+          {
+            generatedAt: new Date().toISOString(),
+            sinceDay,
+            totals: {
+              openErrorGroups: digests.reduce((s, d) => s + d.openErrors.length, 0),
+              humanPageviews: digests.reduce((s, d) => s + (d.humanFunnel.pageview || 0), 0),
+              humanToolRuns: digests.reduce(
+                (s, d) => s + (d.humanFunnel.real_run || 0) + (d.humanFunnel.sample_run || 0),
+                0
+              ),
+              mcpCalls: digests.reduce((s, d) => s + (d.humanFunnel.mcp_call || 0), 0),
+              upgradeClicks: digests.reduce((s, d) => s + (d.humanFunnel.upgrade_click || 0), 0),
+              paidCheckouts: digests.reduce((s, d) => s + (d.humanFunnel.checkout_paid || 0), 0),
+            },
+            apps: digests,
+          },
+          { headers: cors }
+        );
+      }
+
+      return new Response(renderDashboardHtml(digests, sinceDay), {
+        status: 200,
+        headers: {
+          "Content-Type": "text/html; charset=utf-8",
+          "X-Content-Type-Options": "nosniff",
+          "X-Frame-Options": "SAMEORIGIN",
+        },
+      });
+    }
+
+    if (url.pathname === "/health") {
+      return Response.json({ ok: true, service: "pistack-ops", shards: KNOWN_APPS.length });
+    }
+
+    return Response.json({ ok: false, error: "Not found" }, { status: 404, headers: cors });
+  },
+} satisfies ExportedHandler<Env>;
