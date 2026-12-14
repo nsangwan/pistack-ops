@@ -1,5 +1,6 @@
 import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import { scrubPii } from "../src/scrub";
 
 describe("pistack-ops Telemetry, Friction & Self-Healing Spine", () => {
   it("serves /beacon.js with PiStackOps client hooks", async () => {
@@ -66,6 +67,43 @@ describe("pistack-ops Telemetry, Friction & Self-Healing Spine", () => {
 
     const afterDigest = (await (await SELF.fetch("https://ops.preps.in/v1/digest")).json()) as typeof digest;
     expect(afterDigest.apps.find((a) => a.app === "clearinvoice-eu")!.openErrors).toHaveLength(0);
+  });
+
+  it("preserves Polar webhook rule names in the digest", async () => {
+    const ingest = await SELF.fetch("https://ops.preps.in/v1/ingest", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({
+        app: "agentready",
+        kind: "friction",
+        route: "/api/webhooks/polar",
+        category: "billing",
+        rule: "polar_webhook_invalid_signature",
+        message: "Invalid Polar webhook HMAC signature.",
+      }),
+    });
+    expect(ingest.status).toBe(202);
+
+    const response = await SELF.fetch("https://ops.preps.in/v1/digest?days=1");
+    expect(response.status).toBe(200);
+    const digest = (await response.json()) as {
+      apps: Array<{ app: string; topFriction: Array<{ rule_key: string }> }>;
+    };
+    const app = digest.apps.find((a) => a.app === "agentready");
+    const ruleKey = "/api/webhooks/polar::polar_webhook_invalid_signature";
+    expect(app?.topFriction.map((f) => f.rule_key)).toContain(ruleKey);
+
+    // The worker shares agentready friction groups across tests.
+    const cleanup = await SELF.fetch("https://ops.preps.in/v1/resolve", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ app: "agentready", ruleKey }),
+    });
+    expect(cleanup.status).toBe(200);
+  });
+
+  it.each(["polar_oat_1234567890", "polar_cl_abcdef12345", "sk_live_abcdef12345"])("redacts %s", (token) => {
+    expect(scrubPii(token)).toBe("[REDACTED_KEY]");
   });
 
   it("resolves only the matching friction group and requires a ruleKey or fingerprint", async () => {

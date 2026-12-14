@@ -1,6 +1,6 @@
 const EMAIL_RE = /[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}/gi;
 const BEARER_RE = /\b(Bearer|Basic|Token)\s+[A-Za-z0-9._~+/-]+=*/gi;
-const SECRET_RE = /\b(sk|pk|polar|whsec|ghp|apify_api)_[A-Za-z0-9_-]{8,}\b/gi;
+const SECRET_RE = /\b(sk|pk|polar(?!_webhook_)|whsec|ghp|apify_api)_[A-Za-z0-9_-]{8,}\b/gi;
 const IBAN_RE = /\b[A-Z]{2}\d{2}[A-Z0-9]{11,30}\b/g;
 const LONG_DIGITS_RE = /\b\d{7,}\b/g;
 
