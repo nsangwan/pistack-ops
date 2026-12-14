@@ -6,6 +6,7 @@ export const KNOWN_APPS = [
   "clearrecon",
   "agentready",
   "clearcbam",
+  "cleardpp",
   "clearapprove-monday",
   "clearintake-monday",
   "clearcast-monday",
