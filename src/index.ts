@@ -192,6 +192,11 @@ export class OpsTelemetryDO extends DurableObject<Env> {
     return { resolved: true };
   }
 
+  async resolveFriction(ruleKey: string): Promise<{ resolved: boolean }> {
+    this.ctx.storage.sql.exec("DELETE FROM friction_events WHERE rule_key = ?", ruleKey);
+    return { resolved: true };
+  }
+
   async getDigest(app: string, sinceDay: string): Promise<AppDigest> {
     const openErrors = this.ctx.storage.sql
       .exec<ErrorRow>(
@@ -535,14 +540,16 @@ export default {
       if (adminSecret && !(await timingSafeMatch(authHeader, adminSecret))) {
         return Response.json({ ok: false, error: "Unauthorized" }, { status: 401, headers: cors });
       }
-      const payload = (await request.json()) as { app?: string; fingerprint?: string };
+      const payload = (await request.json()) as { app?: string; fingerprint?: string; ruleKey?: string };
       const app = normalizeAppSlug(payload.app);
-      if (!app || !payload.fingerprint) {
-        return Response.json({ ok: false, error: "Missing app or fingerprint" }, { status: 400, headers: cors });
+      const { fingerprint, ruleKey } = payload;
+      if (!app || (!fingerprint && !ruleKey)) {
+        return Response.json({ ok: false, error: "Provide app and either fingerprint or ruleKey" }, { status: 400, headers: cors });
       }
       const stub = env.OPS_DO.getByName(app);
-      const res = await stub.resolveError(payload.fingerprint);
-      return Response.json({ ok: true, ...res }, { headers: cors });
+      if (fingerprint) await stub.resolveError(fingerprint);
+      if (ruleKey) await stub.resolveFriction(ruleKey);
+      return Response.json({ ok: true, resolved: true }, { headers: cors });
     }
 
     if (url.pathname === "/v1/digest" || url.pathname === "/" || url.pathname === "/dashboard") {

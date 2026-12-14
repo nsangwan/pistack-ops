@@ -68,6 +68,32 @@ describe("pistack-ops Telemetry, Friction & Self-Healing Spine", () => {
     expect(afterDigest.apps.find((a) => a.app === "clearinvoice-eu")!.openErrors).toHaveLength(0);
   });
 
+  it("resolves only the matching friction group and requires a ruleKey or fingerprint", async () => {
+    const app = "agentready";
+    const post = (path: string, fields: Record<string, string>) =>
+      SELF.fetch(`https://ops.preps.in/v1/${path}`, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ app, ...fields }),
+      });
+    const frictionKeys = async () => {
+      const response = await SELF.fetch("https://ops.preps.in/v1/digest");
+      const digest = (await response.json()) as {
+        apps: Array<{ app: string; topFriction: Array<{ rule_key: string }> }>;
+      };
+      return digest.apps.find((a) => a.app === app)!.topFriction.map((f) => f.rule_key).sort();
+    };
+
+    await post("ingest", { kind: "friction", route: "/" });
+    await post("ingest", { kind: "friction", route: "/", rule: "other" });
+    expect((await post("resolve", {})).status).toBe(400);
+    expect(await frictionKeys()).toEqual(["/::general", "/::other"]);
+
+    const response = await post("resolve", { ruleKey: "/::general" });
+    expect(response.status).toBe(200);
+    expect(await frictionKeys()).toEqual(["/::other"]);
+  });
+
   it("separates human funnel conversions from bot hits and tracks verifier friction", async () => {
     // Human pageview from Google
     await SELF.fetch("https://ops.preps.in/v1/beacon", {
