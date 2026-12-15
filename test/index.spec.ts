@@ -3,18 +3,55 @@ import { describe, expect, it } from "vitest";
 import type { AppDigest } from "../src/index";
 import { scrubPii } from "../src/scrub";
 
+const base = "https://ops.pistacks.com";
+
+describe.each([base, "https://ops.preps.in"])("CORS on %s", (host) => {
+  it.each([
+    "https://pistacks.com",
+    "https://clearinvoice.pistacks.com",
+    "https://preps.in",
+    "https://clearinvoice.preps.in",
+  ])("echoes %s for credentialed requests", async (origin) => {
+    const headers = { Origin: origin };
+    const preflight = await SELF.fetch(host + "/v1/beacon", {
+      method: "OPTIONS",
+      headers: { ...headers, "Access-Control-Request-Method": "POST" },
+    });
+    expect(preflight.status).toBe(204);
+    const script = await SELF.fetch(host + "/beacon.js", { headers });
+    for (const res of [preflight, script]) {
+      expect(res.headers.get("Access-Control-Allow-Origin")).toBe(origin);
+      expect(res.headers.get("Access-Control-Allow-Credentials")).toBe("true");
+      expect(res.headers.get("Vary")).toBe("Origin");
+    }
+  });
+
+  it.each([
+    "https://evil-pistacks.com",
+    "https://pistacks.com.example.org",
+    "https://evilpreps.in",
+    "http://clearinvoice.pistacks.com",
+    "null",
+  ])("denies CORS for %s", async (origin) => {
+    const res = await SELF.fetch(host + "/v1/beacon", { method: "OPTIONS", headers: { Origin: origin } });
+    expect(res.headers.has("Access-Control-Allow-Origin")).toBe(false);
+  });
+});
+
 describe("pistack-ops Telemetry, Friction & Self-Healing Spine", () => {
   it("serves /beacon.js with PiStackOps client hooks", async () => {
-    const res = await SELF.fetch("https://ops.preps.in/beacon.js", {
+    const res = await SELF.fetch(`${base}/beacon.js`, {
       headers: { Origin: "https://clearinvoice.preps.in" },
     });
     expect(res.status).toBe(200);
     expect(res.headers.get("access-control-allow-origin")).toBe("https://clearinvoice.preps.in");
-    expect(await res.text()).toContain("window.PiStackOps");
+    const script = await res.text();
+    expect(script).toContain("window.PiStackOps");
+    expect(script).toContain("https://ops.pistacks.com/v1/beacon");
   });
 
   it("scrubs PII, deduplicates runtime error groups, and resolves fixed fingerprints", async () => {
-    const ingest1 = await SELF.fetch("https://ops.preps.in/v1/ingest", {
+    const ingest1 = await SELF.fetch(`${base}/v1/ingest`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -32,7 +69,7 @@ describe("pistack-ops Telemetry, Friction & Self-Healing Spine", () => {
     expect(fingerprint).toHaveLength(24);
 
     // Duplicate error increments count
-    await SELF.fetch("https://ops.preps.in/v1/ingest", {
+    await SELF.fetch(`${base}/v1/ingest`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -45,7 +82,7 @@ describe("pistack-ops Telemetry, Friction & Self-Healing Spine", () => {
       }),
     });
 
-    const digestRes = await SELF.fetch("https://ops.preps.in/v1/digest");
+    const digestRes = await SELF.fetch(`${base}/v1/digest`);
     expect(digestRes.status).toBe(200);
     const digest = (await digestRes.json()) as {
       totals: { openErrorGroups: number };
@@ -59,19 +96,19 @@ describe("pistack-ops Telemetry, Friction & Self-Healing Spine", () => {
     expect(appDigest.openErrors[0].sample_stack).toContain("[REDACTED_TOKEN]");
 
     // Resolve the error after self-healing fix
-    const resolveRes = await SELF.fetch("https://ops.preps.in/v1/resolve", {
+    const resolveRes = await SELF.fetch(`${base}/v1/resolve`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: "Bearer test-only" },
       body: JSON.stringify({ app: "clearinvoice-eu", fingerprint }),
     });
     expect(resolveRes.status).toBe(200);
 
-    const afterDigest = (await (await SELF.fetch("https://ops.preps.in/v1/digest")).json()) as typeof digest;
+    const afterDigest = (await (await SELF.fetch(`${base}/v1/digest`)).json()) as typeof digest;
     expect(afterDigest.apps.find((a) => a.app === "clearinvoice-eu")!.openErrors).toHaveLength(0);
   });
 
   it("preserves Polar webhook rule names in the digest", async () => {
-    const ingest = await SELF.fetch("https://ops.preps.in/v1/ingest", {
+    const ingest = await SELF.fetch(`${base}/v1/ingest`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -85,7 +122,7 @@ describe("pistack-ops Telemetry, Friction & Self-Healing Spine", () => {
     });
     expect(ingest.status).toBe(202);
 
-    const response = await SELF.fetch("https://ops.preps.in/v1/digest?days=1");
+    const response = await SELF.fetch(`${base}/v1/digest?days=1`);
     expect(response.status).toBe(200);
     const digest = (await response.json()) as {
       apps: Array<{ app: string; topFriction: Array<{ rule_key: string }> }>;
@@ -95,7 +132,7 @@ describe("pistack-ops Telemetry, Friction & Self-Healing Spine", () => {
     expect(app?.topFriction.map((f) => f.rule_key)).toContain(ruleKey);
 
     // The worker shares agentready friction groups across tests.
-    const cleanup = await SELF.fetch("https://ops.preps.in/v1/resolve", {
+    const cleanup = await SELF.fetch(`${base}/v1/resolve`, {
       method: "POST",
       headers: { "Content-Type": "application/json", Authorization: "Bearer test-only" },
       body: JSON.stringify({ app: "agentready", ruleKey }),
@@ -110,13 +147,13 @@ describe("pistack-ops Telemetry, Friction & Self-Healing Spine", () => {
   it("resolves only the matching friction group and rejects an empty action", async () => {
     const app = "agentready";
     const post = (path: string, fields: Record<string, string>) =>
-      SELF.fetch(`https://ops.preps.in/v1/${path}`, {
+      SELF.fetch(`${base}/v1/${path}`, {
         method: "POST",
         headers: { "Content-Type": "application/json", Authorization: "Bearer test-only" },
         body: JSON.stringify({ app, ...fields }),
       });
     const frictionKeys = async () => {
-      const response = await SELF.fetch("https://ops.preps.in/v1/digest");
+      const response = await SELF.fetch(`${base}/v1/digest`);
       const digest = (await response.json()) as {
         apps: Array<{ app: string; topFriction: Array<{ rule_key: string }> }>;
       };
@@ -135,7 +172,7 @@ describe("pistack-ops Telemetry, Friction & Self-Healing Spine", () => {
 
   it("separates human funnel conversions from bot hits and tracks verifier friction", async () => {
     // Human pageview from Google
-    await SELF.fetch("https://ops.preps.in/v1/beacon", {
+    await SELF.fetch(`${base}/v1/beacon`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -151,7 +188,7 @@ describe("pistack-ops Telemetry, Friction & Self-Healing Spine", () => {
     });
 
     // Bot hit
-    await SELF.fetch("https://ops.preps.in/v1/beacon", {
+    await SELF.fetch(`${base}/v1/beacon`, {
       method: "POST",
       headers: {
         "Content-Type": "application/json",
@@ -166,7 +203,7 @@ describe("pistack-ops Telemetry, Friction & Self-Healing Spine", () => {
     });
 
     // Contextual verifier friction
-    await SELF.fetch("https://ops.preps.in/v1/ingest", {
+    await SELF.fetch(`${base}/v1/ingest`, {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({
@@ -179,7 +216,7 @@ describe("pistack-ops Telemetry, Friction & Self-Healing Spine", () => {
       }),
     });
 
-    const digest = (await (await SELF.fetch("https://ops.preps.in/v1/digest")).json()) as {
+    const digest = (await (await SELF.fetch(`${base}/v1/digest`)).json()) as {
       apps: Array<{
         app: string;
         humanFunnel: Record<string, number>;
@@ -194,13 +231,12 @@ describe("pistack-ops Telemetry, Friction & Self-Healing Spine", () => {
     expect(cr.topReferrers[0].host).toBe("www.google.com");
     expect(cr.topFriction[0].rule_key).toContain("TALLY_DATE_PARSE");
 
-    const dash = await SELF.fetch("https://ops.preps.in/dashboard");
+    const dash = await SELF.fetch(`${base}/dashboard`);
     expect(dash.status).toBe(200);
     expect(await dash.text()).toContain("TALLY_DATE_PARSE");
   });
 });
 
-const base = "https://ops.preps.in";
 const postEvent = (path: string, body: object, headers: Record<string, string> = {}) =>
   SELF.fetch(base + path, {
     method: "POST",

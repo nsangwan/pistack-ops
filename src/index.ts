@@ -260,25 +260,24 @@ export class OpsTelemetryDO extends DurableObject<Env> {
   }
 }
 
-function corsHeaders(origin: string | null, suffix: string): Record<string, string> {
-  let allow = "https://pistack.preps.in";
-  if (origin) {
-    try {
-      const u = new URL(origin);
-      if (u.hostname === "preps.in" || u.hostname.endsWith(suffix)) {
-        allow = origin;
-      }
-    } catch {
-      // ignore invalid origin
-    }
-  }
-  return {
-    "Access-Control-Allow-Origin": allow,
+function corsHeaders(origin: string | null, domains: string[]): Record<string, string> {
+  const headers: Record<string, string> = {
     "Access-Control-Allow-Credentials": "true",
     "Access-Control-Allow-Methods": "GET, HEAD, POST, OPTIONS",
     "Access-Control-Allow-Headers": "Content-Type, Authorization, X-PiStack-Internal",
     Vary: "Origin",
   };
+  if (origin && URL.canParse(origin)) {
+    const url = new URL(origin);
+    if (
+      url.protocol === "https:" &&
+      url.origin === origin &&
+      domains.some((domain) => url.hostname === domain || url.hostname.endsWith(`.${domain}`))
+    ) {
+      headers["Access-Control-Allow-Origin"] = origin;
+    }
+  }
+  return headers;
 }
 
 function extractReferrerHost(raw: string | undefined): string {
@@ -294,7 +293,7 @@ function extractReferrerHost(raw: string | undefined): string {
 const BEACON_JS = `(() => {
   const script = document.currentScript || document.querySelector('script[data-app]');
   const app = (script && script.getAttribute('data-app')) || location.hostname.split('.')[0] || 'pistack-site';
-  const endpoint = 'https://ops.preps.in/v1/beacon';
+  const endpoint = 'https://ops.pistacks.com/v1/beacon';
   let isInternal = navigator.webdriver === true || new URLSearchParams(location.search).get('internal') === '1';
   try {
     isInternal ||= localStorage.getItem('pistack_internal') === '1';
@@ -402,6 +401,7 @@ function renderDashboardHtml(digests: AppDigest[], sinceDay: string): string {
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
+  <link rel="canonical" href="https://ops.pistacks.com/dashboard">
   <title>PiStack Operations, Funnel &amp; Self-Healing Telemetry</title>
   <meta name="robots" content="noindex, nofollow">
   <style>
@@ -479,8 +479,7 @@ export default {
     const head = request.method === "HEAD";
     const url = new URL(request.url);
     const origin = request.headers.get("Origin");
-    const suffix = env.ALLOWED_ORIGIN_SUFFIX || ".preps.in";
-    const cors = corsHeaders(origin, suffix);
+    const cors = corsHeaders(origin, env.ALLOWED_ORIGIN_DOMAINS);
 
     if (request.method === "OPTIONS") {
       return new Response(null, { status: 204, headers: cors });

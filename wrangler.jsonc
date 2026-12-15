@@ -24,6 +24,6 @@
     }
   ],
   "vars": {
-    "ALLOWED_ORIGIN_SUFFIX": ".preps.in"
+    "ALLOWED_ORIGIN_DOMAINS": ["pistacks.com", "preps.in"]
   }
 }
