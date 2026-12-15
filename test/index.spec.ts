@@ -442,3 +442,14 @@ it("requires admin auth and clears only the requested app and stage before an ex
   expect(apps.find(a => a.app === app)?.humanFunnel).toEqual({ pageview: 1 });
   expect(apps.find(a => a.app === "clearcbam")?.humanFunnel).toEqual({ checkout_paid: 1 });
 });
+
+it("classifies localhost and 127.0.0.1 origin or referrer hits as internal without polluting human funnels", async () => {
+  const before = (await readDigest()).apps.find(a => a.app === "clearrecon");
+  const beforeInternal = before?.internalHits ?? 0;
+  await postEvent("/v1/ingest", { app: "clearrecon", kind: "funnel", stage: "real_run", referrer: "http://127.0.0.1:8787/", isBot: false });
+  await postEvent("/v1/ingest", { app: "clearrecon", kind: "funnel", stage: "own_data_success", isBot: false }, { Origin: "http://localhost:8787" });
+  const after = (await readDigest()).apps.find(a => a.app === "clearrecon");
+  expect(after?.humanFunnel?.real_run).toBe(before?.humanFunnel?.real_run);
+  expect(after?.humanFunnel?.own_data_success).toBe(before?.humanFunnel?.own_data_success);
+  expect(after?.internalHits).toBe(beforeInternal + 2);
+});

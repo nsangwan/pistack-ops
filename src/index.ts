@@ -291,11 +291,24 @@ function extractReferrerHost(raw: string | undefined): string {
   }
 }
 
+function isLocalHost(host: string): boolean {
+  const h = host.toLowerCase();
+  return (
+    h === "localhost" ||
+    h === "127.0.0.1" ||
+    h === "::1" ||
+    h === "[::1]" ||
+    h === "0.0.0.0" ||
+    h.endsWith(".local") ||
+    h.endsWith(".localhost")
+  );
+}
+
 const BEACON_JS = `(() => {
   const script = document.currentScript || document.querySelector('script[data-app]');
   const app = (script && script.getAttribute('data-app')) || location.hostname.split('.')[0] || 'pistack-site';
   const endpoint = 'https://ops.pistacks.com/v1/beacon';
-  let isInternal = navigator.webdriver === true || new URLSearchParams(location.search).get('internal') === '1';
+  let isInternal = navigator.webdriver === true || new URLSearchParams(location.search).get('internal') === '1' || /^(localhost|127\\.0\\.0\\.1|\\[::1\\]|0\\.0\\.0\\.0)$|\\.local$|\\.localhost$/i.test(location.hostname || '');
   try {
     isInternal ||= localStorage.getItem('pistack_internal') === '1';
   } catch (_) {}
@@ -558,9 +571,16 @@ export default {
         return Response.json({ ok: false, error: "Invalid app or event kind" }, { status: 400, headers: cors });
       }
 
+      const referrerHost = extractReferrerHost(body.referrer || request.headers.get("Referer") || undefined);
+      const originHost = extractReferrerHost(origin || undefined);
       const internalHeader = request.headers.get("X-PiStack-Internal")?.toLowerCase();
       const isInternal =
-        body.isInternal === true || internalHeader === "1" || internalHeader === "true" || url.searchParams.has("internal", "1");
+        body.isInternal === true ||
+        internalHeader === "1" ||
+        internalHeader === "true" ||
+        url.searchParams.has("internal", "1") ||
+        isLocalHost(referrerHost) ||
+        isLocalHost(originHost);
       if (isInternal && body.kind !== "funnel") {
         return Response.json({ ok: true, app }, { status: 202, headers: cors });
       }
@@ -588,7 +608,7 @@ export default {
         message,
         stack,
         context,
-        referrerHost: extractReferrerHost(body.referrer || request.headers.get("Referer") || undefined),
+        referrerHost,
         isBot,
         isInternal,
       });
