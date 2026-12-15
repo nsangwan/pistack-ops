@@ -12,6 +12,7 @@ export const KNOWN_APPS = [
   "clearintake-monday",
   "clearcast-monday",
   "clearsync-importer",
+  "clearsheet-mcp",
   "pistack-site",
 ] as const;
 
