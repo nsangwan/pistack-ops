@@ -47,6 +47,11 @@ describe("pistack-ops Telemetry, Friction & Self-Healing Spine", () => {
     expect(res.headers.get("access-control-allow-origin")).toBe("https://clearinvoice.preps.in");
     const script = await res.text();
     expect(script).toContain("window.PiStackOps");
+    expect(script.match(/explicitStage === '[a-z_]+'/g)).toEqual([
+      "explicitStage === 'lead_intent'",
+      "explicitStage === 'proof_click'",
+      "explicitStage === 'upgrade_click'",
+    ]);
     expect(script).toContain("https://ops.pistacks.com/v1/beacon");
   });
 
@@ -259,6 +264,8 @@ it.each(["/", "/health", "/beacon.js", "/dashboard", "/v1/digest"])("matches GET
 });
 
 it.each([
+  ["proof_click", "proofClicks"],
+  ["own_data_compile_success", "ownDataCompileSuccesses"],
   ["lead_intent", "leadIntents"],
   ["upgrade_click", "upgradeClicks"],
   ["checkout_paid", "paidCheckouts"],
@@ -275,33 +282,43 @@ it.each([
   expect(after.apps.find(a => a.app === event.app)?.humanFunnel).toEqual({ ...funnel, [stage]: (funnel[stage] || 0) + 1 });
 });
 
-it("excludes internal and bot own-data successes from human counts", async () => {
+it.each(["own_data_success", "own_data_compile_success", "proof_click"])("excludes internal and bot %s from human counts", async stage => {
   const { totals, apps } = await readDigest();
-  const event = { app: "agentready", kind: "funnel", stage: "own_data_success" };
+  const event = { app: "agentready", kind: "funnel", stage };
   const before = apps.find(a => a.app === event.app)!;
   await postEvent("/v1/beacon", event, { "X-PiStack-Internal": "1" });
+  await postEvent("/v1/beacon", { ...event, isInternal: true });
   await postEvent("/v1/beacon", event, { "User-Agent": "GPTBot/1.2" });
   const after = await readDigest();
   expect(after.totals).toEqual(totals);
   expect(after.apps.find(a => a.app === event.app)).toEqual({
-    ...before, internalHits: before.internalHits + 1, botHits: before.botHits + 1,
+    ...before, internalHits: before.internalHits + 2, botHits: before.botHits + 1,
   });
 });
 
-it("separates real runs, own-data successes, samples and MCP calls in the dashboard summary and app row", async () => {
+it("separates funnel stages in the dashboard summary and app row", async () => {
   const app = "clearcast-monday";
   const before = await readDigest();
-  for (const stage of ["real_run", "own_data_success", "own_data_success", "sample_run", "sample_run", "sample_run", "mcp_call", "lead_intent", "lead_intent"]) {
+  for (const stage of [
+    "real_run", "own_data_success", "own_data_success", "own_data_compile_success",
+    "sample_run", "sample_run", "sample_run", "mcp_call", "proof_click", "lead_intent", "lead_intent",
+  ]) {
     await postEvent("/v1/beacon", { app, kind: "funnel", stage, isBot: false });
   }
   const html = await (await SELF.fetch(base + "/dashboard")).text();
   expect(html).toContain(`<strong>${before.totals.humanToolRuns + 1}</strong><span>Real Own-Data Runs`);
   expect(html).toContain(`<strong>${before.totals.ownDataSuccesses + 2}</strong><span>Own-Data Successes</span>`);
   expect(html).toContain("<th>Own-Data Successes <code>(own_data_success)</code></th>");
+  expect(html).toContain(`<strong>${before.totals.ownDataCompileSuccesses + 1}</strong><span>Compile Successes</span>`);
+  expect(html).toContain("<th>Compile Successes <code>(own_data_compile_success)</code></th>");
+  expect(html).toContain(`<strong>${before.totals.proofClicks + 1}</strong><span>Proof Clicks</span>`);
+  expect(html).toContain("<th>Proof Clicks <code>(proof_click)</code></th>");
   expect(html).toContain(`<strong>${before.totals.sampleRuns + 3}</strong><span>Sample Runs`);
   expect(html).toContain(`<strong>${before.totals.leadIntents + 2}</strong><span>Lead Intents</span>`);
   expect(html).toMatch(/<th>Lead Intents<\/th>\s*<th>Upgrade Clicks<\/th>\s*<th>Paid Checkouts<\/th>/);
-  expect(html).toMatch(/<th scope="row">clearcast-monday<\/th>(?:\s*<td>0<\/td>){3}\s*<td>1<\/td>\s*<td>2<\/td>\s*<td>3<\/td>\s*<td>1<\/td>\s*<td>2<\/td>(?:\s*<td>0<\/td>){2}/);
+  const row = html.split('<th scope="row">clearcast-monday</th>')[1].split("</tr>")[0];
+  expect(Array.from(row.matchAll(/<td>(\d+)<\/td>/g), match => Number(match[1])))
+    .toEqual([0, 0, 0, 1, 2, 1, 3, 1, 1, 2, 0, 0, 0]);
 });
 
 it("keeps smoke events out of human totals, referrals, bots and issue queues", async () => {
@@ -364,6 +381,19 @@ it("prioritizes lead markers over checkout links and explicit upgrades", async (
   const clicks = await Promise.all(sent.slice(1).map(async blob => JSON.parse(await blob.text())));
   expect(clicks).toMatchObject([
     { kind: "funnel", stage: "lead_intent", context: "x".repeat(120) },
+    { kind: "funnel", stage: "lead_intent", context: "/scope" },
+  ]);
+});
+
+it("handles proof clicks after leads and before upgrades, emitting one stage per click", async () => {
+  const { sent, click } = await runBeacon();
+  click({ "data-ops-stage": "proof_click", href: "https://buy.polar.sh/proof", "data-ops-context": "x".repeat(125) });
+  click({ "data-ops-proof": "", "data-ops-upgrade": "", href: "/workbook.xlsx" });
+  click({ "data-ops-proof": "", "data-ops-lead": "", href: "/scope" });
+  const clicks = await Promise.all(sent.slice(1).map(async blob => JSON.parse(await blob.text())));
+  expect(clicks).toMatchObject([
+    { kind: "funnel", stage: "proof_click", context: "x".repeat(120) },
+    { kind: "funnel", stage: "proof_click", context: "/workbook.xlsx" },
     { kind: "funnel", stage: "lead_intent", context: "/scope" },
   ]);
 });

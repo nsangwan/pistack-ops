@@ -325,6 +325,8 @@ const BEACON_JS = `(() => {
     const explicitContext = el.getAttribute('data-ops-context') || '';
     if (explicitStage === 'lead_intent' || el.hasAttribute('data-ops-lead')) {
       send({ kind: 'funnel', stage: 'lead_intent', context: (explicitContext || href).slice(0, 120) });
+    } else if (explicitStage === 'proof_click' || el.hasAttribute('data-ops-proof')) {
+      send({ kind: 'funnel', stage: 'proof_click', context: (explicitContext || href).slice(0, 120) });
     } else if (explicitStage === 'upgrade_click' || href.includes('buy.polar.sh') || el.hasAttribute('data-ops-upgrade')) {
       send({ kind: 'funnel', stage: 'upgrade_click', context: (explicitContext || href).slice(0, 120) });
     }
@@ -354,9 +356,11 @@ function digestTotals(digests: AppDigest[]) {
     openErrorGroups: digests.reduce((sum, d) => sum + d.openErrors.length, 0),
     humanPageviews: count("pageview"),
     humanToolRuns: count("real_run"),
+    ownDataCompileSuccesses: count("own_data_compile_success"),
     sampleRuns: count("sample_run"),
     ownDataSuccesses: count("own_data_success"),
     mcpCalls: count("mcp_call"),
+    proofClicks: count("proof_click"),
     leadIntents: count("lead_intent"),
     upgradeClicks: count("upgrade_click"),
     paidCheckouts: count("checkout_paid"),
@@ -374,8 +378,10 @@ function renderDashboardHtml(digests: AppDigest[], sinceDay: string): string {
         <td>${d.humanFunnel.pageview || 0}</td>
         <td>${d.humanFunnel.real_run || 0}</td>
         <td>${d.humanFunnel.own_data_success || 0}</td>
+        <td>${d.humanFunnel.own_data_compile_success || 0}</td>
         <td>${d.humanFunnel.sample_run || 0}</td>
         <td>${d.humanFunnel.mcp_call || 0}</td>
+        <td>${d.humanFunnel.proof_click || 0}</td>
         <td>${d.humanFunnel.lead_intent || 0}</td>
         <td>${d.humanFunnel.upgrade_click || 0}</td>
         <td>${d.humanFunnel.checkout_paid || 0}</td>
@@ -448,8 +454,10 @@ function renderDashboardHtml(digests: AppDigest[], sinceDay: string): string {
       <div class="kpi"><strong>${totals.humanPageviews}</strong><span>Human Pageviews</span></div>
       <div class="kpi"><strong>${totals.humanToolRuns}</strong><span>Real Own-Data Runs</span></div>
       <div class="kpi"><strong>${totals.ownDataSuccesses}</strong><span>Own-Data Successes</span></div>
+      <div class="kpi"><strong>${totals.ownDataCompileSuccesses}</strong><span>Compile Successes</span></div>
       <div class="kpi"><strong>${totals.sampleRuns}</strong><span>Sample Runs</span></div>
       <div class="kpi"><strong>${totals.mcpCalls}</strong><span>MCP Calls</span></div>
+      <div class="kpi"><strong>${totals.proofClicks}</strong><span>Proof Clicks</span></div>
       <div class="kpi"><strong>${totals.leadIntents}</strong><span>Lead Intents</span></div>
       <div class="kpi"><strong>${totals.upgradeClicks}</strong><span>Upgrade CTA Clicks</span></div>
       <div class="kpi"><strong>${totals.paidCheckouts}</strong><span>Paid Checkouts</span></div>
@@ -466,8 +474,10 @@ function renderDashboardHtml(digests: AppDigest[], sinceDay: string): string {
             <th>Human Views</th>
             <th>Real Own-Data Runs <code>(real_run)</code></th>
             <th>Own-Data Successes <code>(own_data_success)</code></th>
+            <th>Compile Successes <code>(own_data_compile_success)</code></th>
             <th>Sample Runs <code>(sample_run)</code></th>
             <th>MCP Calls</th>
+            <th>Proof Clicks <code>(proof_click)</code></th>
             <th>Lead Intents</th>
             <th>Upgrade Clicks</th>
             <th>Paid Checkouts</th>
