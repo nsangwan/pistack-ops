@@ -321,8 +321,10 @@ const BEACON_JS = `(() => {
     const el = e.target && e.target.closest ? e.target.closest('a,button') : null;
     if (!el) return;
     const href = el.getAttribute('href') || '';
-    if (href.includes('buy.polar.sh') || href.includes('/pricing') || el.hasAttribute('data-ops-upgrade')) {
-      send({ kind: 'funnel', stage: 'upgrade_click', context: href.slice(0, 120) });
+    const explicitStage = el.getAttribute('data-ops-stage') || '';
+    const explicitContext = el.getAttribute('data-ops-context') || '';
+    if (explicitStage === 'upgrade_click' || href.includes('buy.polar.sh') || href.includes('/pricing') || el.hasAttribute('data-ops-upgrade')) {
+      send({ kind: 'funnel', stage: 'upgrade_click', context: (explicitContext || href).slice(0, 120) });
     }
     if (el.hasAttribute('data-ops-report')) {
       const rule = el.getAttribute('data-ops-rule') || 'user_flagged_issue';
@@ -368,6 +370,7 @@ function renderDashboardHtml(digests: AppDigest[], sinceDay: string): string {
         <td>${d.topFriction.reduce((s, f) => s + f.count, 0)}</td>
         <td>${d.humanFunnel.pageview || 0}</td>
         <td>${d.humanFunnel.real_run || 0}</td>
+        <td>${d.humanFunnel.own_data_success || 0}</td>
         <td>${d.humanFunnel.sample_run || 0}</td>
         <td>${d.humanFunnel.mcp_call || 0}</td>
         <td>${d.humanFunnel.upgrade_click || 0}</td>
@@ -440,6 +443,7 @@ function renderDashboardHtml(digests: AppDigest[], sinceDay: string): string {
       <div class="kpi"><strong>${totals.openErrorGroups}</strong><span>Open Error Groups</span></div>
       <div class="kpi"><strong>${totals.humanPageviews}</strong><span>Human Pageviews</span></div>
       <div class="kpi"><strong>${totals.humanToolRuns}</strong><span>Real Own-Data Runs</span></div>
+      <div class="kpi"><strong>${totals.ownDataSuccesses}</strong><span>Own-Data Successes</span></div>
       <div class="kpi"><strong>${totals.sampleRuns}</strong><span>Sample Runs</span></div>
       <div class="kpi"><strong>${totals.mcpCalls}</strong><span>MCP Calls</span></div>
       <div class="kpi"><strong>${totals.upgradeClicks}</strong><span>Upgrade CTA Clicks</span></div>
@@ -455,6 +459,7 @@ function renderDashboardHtml(digests: AppDigest[], sinceDay: string): string {
             <th>Friction Hits</th>
             <th>Human Views</th>
             <th>Real Own-Data Runs <code>(real_run)</code></th>
+            <th>Own-Data Successes <code>(own_data_success)</code></th>
             <th>Sample Runs <code>(sample_run)</code></th>
             <th>MCP Calls</th>
             <th>Upgrade Clicks</th>

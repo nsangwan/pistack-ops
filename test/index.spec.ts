@@ -263,22 +263,40 @@ it.each([
   ["real_run", "humanToolRuns"],
   ["own_data_success", "ownDataSuccesses"],
 ] as const)("counts %s only in %s", async (stage, metric) => {
-  const { totals } = await readDigest();
+  const { totals, apps } = await readDigest();
   const event = { app: "agentready", kind: "funnel", stage, isBot: false };
+  const funnel = apps.find(a => a.app === event.app)!.humanFunnel;
   expect((await postEvent("/v1/ingest", event)).status).toBe(202);
-  expect((await readDigest()).totals).toEqual({ ...totals, [metric]: totals[metric] + 1 });
+  const after = await readDigest();
+  expect(after.totals).toEqual({ ...totals, [metric]: totals[metric] + 1 });
+  expect(after.apps.find(a => a.app === event.app)?.humanFunnel).toEqual({ ...funnel, [stage]: (funnel[stage] || 0) + 1 });
 });
 
-it("separates real runs, samples and MCP calls in the dashboard summary and app row", async () => {
+it("excludes internal and bot own-data successes from human counts", async () => {
+  const { totals, apps } = await readDigest();
+  const event = { app: "agentready", kind: "funnel", stage: "own_data_success" };
+  const before = apps.find(a => a.app === event.app)!;
+  await postEvent("/v1/beacon", event, { "X-PiStack-Internal": "1" });
+  await postEvent("/v1/beacon", event, { "User-Agent": "GPTBot/1.2" });
+  const after = await readDigest();
+  expect(after.totals).toEqual(totals);
+  expect(after.apps.find(a => a.app === event.app)).toEqual({
+    ...before, internalHits: before.internalHits + 1, botHits: before.botHits + 1,
+  });
+});
+
+it("separates real runs, own-data successes, samples and MCP calls in the dashboard summary and app row", async () => {
   const app = "clearcast-monday";
   const before = await readDigest();
-  for (const stage of ["real_run", "sample_run", "sample_run", "mcp_call"]) {
+  for (const stage of ["real_run", "own_data_success", "own_data_success", "sample_run", "sample_run", "sample_run", "mcp_call"]) {
     await postEvent("/v1/beacon", { app, kind: "funnel", stage, isBot: false });
   }
   const html = await (await SELF.fetch(base + "/dashboard")).text();
   expect(html).toContain(`<strong>${before.totals.humanToolRuns + 1}</strong><span>Real Own-Data Runs`);
-  expect(html).toContain(`<strong>${before.totals.sampleRuns + 2}</strong><span>Sample Runs`);
-  expect(html).toMatch(/<th scope="row">clearcast-monday<\/th>(?:\s*<td>0<\/td>){3}\s*<td>1<\/td>\s*<td>2<\/td>\s*<td>1<\/td>/);
+  expect(html).toContain(`<strong>${before.totals.ownDataSuccesses + 2}</strong><span>Own-Data Successes</span>`);
+  expect(html).toContain("<th>Own-Data Successes <code>(own_data_success)</code></th>");
+  expect(html).toContain(`<strong>${before.totals.sampleRuns + 3}</strong><span>Sample Runs`);
+  expect(html).toMatch(/<th scope="row">clearcast-monday<\/th>(?:\s*<td>0<\/td>){3}\s*<td>1<\/td>\s*<td>2<\/td>\s*<td>3<\/td>\s*<td>1<\/td>/);
 });
 
 it("keeps smoke events out of human totals, referrals, bots and issue queues", async () => {
@@ -306,23 +324,54 @@ it("keeps smoke events out of human totals, referrals, bots and issue queues", a
   });
 });
 
+async function runBeacon(webdriver = false, search = "", stored: string | null = null) {
+  const script = await (await SELF.fetch(base + "/beacon.js")).text();
+  const sent: Blob[] = [];
+  const run = new Function("navigator", "location", "localStorage", "document", "window", script);
+  let onClick: (event: object) => void;
+  const document = {
+    querySelector: () => null,
+    addEventListener(type: string, listener: typeof onClick) {
+      if (type === "click") onClick = listener;
+    },
+  };
+  run(
+    { webdriver, sendBeacon: (_: string, blob: Blob) => sent.push(blob) },
+    { hostname: "agentready.preps.in", pathname: "/", search },
+    { getItem: (key: string) => key === "pistack_internal" ? stored : null },
+    document,
+    { addEventListener() {} }
+  );
+  function click(attributes: Record<string, string>) {
+    const element = {
+      getAttribute: (name: string) => attributes[name] ?? null,
+      hasAttribute: (name: string) => name in attributes,
+    };
+    onClick({ target: { closest: () => element } });
+  }
+  return { sent, click };
+}
+
+it("tracks explicit upgrade clicks and prefers bounded context over the link URL", async () => {
+  const { sent, click } = await runBeacon();
+  click({ "data-ops-stage": "upgrade_click", "data-ops-context": "credits:cs5h" });
+  click({ href: "https://buy.polar.sh/checkout", "data-ops-context": "x".repeat(125) });
+  click({ href: "/pricing" });
+  click({ "data-ops-upgrade": "", href: "/plans" });
+  click({ "data-ops-stage": "other" });
+  const clicks = await Promise.all(sent.slice(1).map(async blob => JSON.parse(await blob.text())));
+  expect(clicks).toMatchObject(["credits:cs5h", "x".repeat(120), "/pricing", "/plans"].map(context => ({
+    kind: "funnel", stage: "upgrade_click", context,
+  })));
+});
+
 it.each([
   [true, "", null, true],
   [false, "?internal=1", null, true],
   [false, "", "1", true],
   [false, "?internal=0", null, false],
 ] as const)("runs beacon with webdriver=%s search=%s storage=%s", async (webdriver, search, stored, expected) => {
-  const script = await (await SELF.fetch(base + "/beacon.js")).text();
-  const sent: Blob[] = [];
-  const run = new Function("navigator", "location", "localStorage", "document", "window", script);
-  const target = { addEventListener() {} };
-  run(
-    { webdriver, sendBeacon: (_: string, blob: Blob) => sent.push(blob) },
-    { hostname: "agentready.preps.in", pathname: "/", search },
-    { getItem: (key: string) => key === "pistack_internal" ? stored : null },
-    { ...target, querySelector: () => null },
-    target
-  );
+  const { sent } = await runBeacon(webdriver, search, stored);
   expect(JSON.parse(await sent[0].text())).toMatchObject({ stage: "pageview", isInternal: expected });
 });
 
