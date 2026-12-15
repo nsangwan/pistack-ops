@@ -258,13 +258,39 @@ it.each(["/", "/health", "/beacon.js", "/dashboard", "/v1/digest"])("matches GET
   expect(Object.fromEntries(head.headers)).toEqual(Object.fromEntries(get.headers));
 });
 
+it.each([
+  ["sample_run", "sampleRuns"],
+  ["real_run", "humanToolRuns"],
+  ["own_data_success", "ownDataSuccesses"],
+] as const)("counts %s only in %s", async (stage, metric) => {
+  const { totals } = await readDigest();
+  const event = { app: "agentready", kind: "funnel", stage, isBot: false };
+  expect((await postEvent("/v1/ingest", event)).status).toBe(202);
+  expect((await readDigest()).totals).toEqual({ ...totals, [metric]: totals[metric] + 1 });
+});
+
+it("separates real runs, samples and MCP calls in the dashboard summary and app row", async () => {
+  const app = "clearcast-monday";
+  const before = await readDigest();
+  for (const stage of ["real_run", "sample_run", "sample_run", "mcp_call"]) {
+    await postEvent("/v1/beacon", { app, kind: "funnel", stage, isBot: false });
+  }
+  const html = await (await SELF.fetch(base + "/dashboard")).text();
+  expect(html).toContain(`<strong>${before.totals.humanToolRuns + 1}</strong><span>Real Own-Data Runs`);
+  expect(html).toContain(`<strong>${before.totals.sampleRuns + 2}</strong><span>Sample Runs`);
+  expect(html).toMatch(/<th scope="row">clearcast-monday<\/th>(?:\s*<td>0<\/td>){3}\s*<td>1<\/td>\s*<td>2<\/td>\s*<td>1<\/td>/);
+});
+
 it("keeps smoke events out of human totals, referrals, bots and issue queues", async () => {
   const app = "cleardpp";
   const before = await readDigest();
   const headers = { "X-PiStack-Internal": "1" };
   const event = { app, kind: "funnel", isBot: false, referrer: "https://smoke.example/" };
-  for (const stage of ["pageview", "sample_run", "real_run", "mcp_call", "upgrade_click", "checkout_paid"]) {
+  for (const stage of ["pageview", "sample_run", "real_run", "own_data_success", "mcp_call", "upgrade_click", "checkout_paid"]) {
     expect((await postEvent("/v1/ingest", { ...event, stage }, headers)).status).toBe(202);
+  }
+  for (const path of ["/v1/ingest", "/v1/beacon"]) {
+    await postEvent(path + "?internal=1", { ...event, stage: "real_run", isInternal: false });
   }
   await postEvent("/v1/ingest", { ...event, isBot: true }, { "X-PiStack-Internal": "true" });
   await postEvent("/v1/ingest", { ...event, isInternal: true });
@@ -276,7 +302,7 @@ it("keeps smoke events out of human totals, referrals, bots and issue queues", a
   const after = await readDigest();
   expect(after.totals).toEqual(before.totals);
   expect(after.apps.find(a => a.app === app)).toEqual({
-    app, internalHits: 9, botHits: 0, humanFunnel: {}, topReferrers: [], openErrors: [], topFriction: [],
+    app, internalHits: 12, botHits: 0, humanFunnel: {}, topReferrers: [], openErrors: [], topFriction: [],
   });
 });
 

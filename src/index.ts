@@ -343,15 +343,22 @@ function esc(s: string): string {
   return s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
 }
 
-function renderDashboardHtml(digests: AppDigest[], sinceDay: string): string {
-  const totalOpenErrors = digests.reduce((acc, d) => acc + d.openErrors.length, 0);
-  const totalHumanViews = digests.reduce((acc, d) => acc + (d.humanFunnel.pageview || 0), 0);
-  const totalRuns = digests.reduce(
-    (acc, d) => acc + (d.humanFunnel.real_run || 0) + (d.humanFunnel.sample_run || 0) + (d.humanFunnel.mcp_call || 0),
-    0
-  );
-  const totalUpgrades = digests.reduce((acc, d) => acc + (d.humanFunnel.upgrade_click || 0), 0);
+function digestTotals(digests: AppDigest[]) {
+  const count = (stage: string) => digests.reduce((sum, d) => sum + (d.humanFunnel[stage] || 0), 0);
+  return {
+    openErrorGroups: digests.reduce((sum, d) => sum + d.openErrors.length, 0),
+    humanPageviews: count("pageview"),
+    humanToolRuns: count("real_run"),
+    sampleRuns: count("sample_run"),
+    ownDataSuccesses: count("own_data_success"),
+    mcpCalls: count("mcp_call"),
+    upgradeClicks: count("upgrade_click"),
+    paidCheckouts: count("checkout_paid"),
+  };
+}
 
+function renderDashboardHtml(digests: AppDigest[], sinceDay: string): string {
+  const totals = digestTotals(digests);
   const rows = digests
     .map(
       (d) => `<tr>
@@ -359,7 +366,8 @@ function renderDashboardHtml(digests: AppDigest[], sinceDay: string): string {
         <td>${d.openErrors.length}</td>
         <td>${d.topFriction.reduce((s, f) => s + f.count, 0)}</td>
         <td>${d.humanFunnel.pageview || 0}</td>
-        <td>${(d.humanFunnel.real_run || 0) + (d.humanFunnel.sample_run || 0)}</td>
+        <td>${d.humanFunnel.real_run || 0}</td>
+        <td>${d.humanFunnel.sample_run || 0}</td>
         <td>${d.humanFunnel.mcp_call || 0}</td>
         <td>${d.humanFunnel.upgrade_click || 0}</td>
         <td>${d.humanFunnel.checkout_paid || 0}</td>
@@ -412,7 +420,7 @@ function renderDashboardHtml(digests: AppDigest[], sinceDay: string): string {
     h1 { font-size: 1.75rem; margin: 0 0 0.35rem; letter-spacing: -0.02em; }
     h2 { font-size: 1.2rem; margin: 2rem 0 0.65rem; }
     p.sub { color: var(--muted); margin: 0 0 1.5rem; }
-    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(12rem, 1fr)); gap: 0.9rem; margin-bottom: 1.5rem; }
+    .kpis { display: grid; grid-template-columns: repeat(auto-fit, minmax(11rem, 1fr)); gap: 0.9rem; margin-bottom: 1.5rem; }
     .kpi { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 1rem 1.1rem; }
     .kpi strong { display: block; font-size: 1.65rem; }
     .kpi span { font-size: 0.86rem; color: var(--muted); }
@@ -428,10 +436,12 @@ function renderDashboardHtml(digests: AppDigest[], sinceDay: string): string {
     <h1>PiStack Live Telemetry, Funnel &amp; Self-Healing Spine</h1>
     <p class="sub">Window since ${esc(sinceDay)} · PII-scrubbed sharded SQLite Durable Objects · JSON feed at <a href="/v1/digest"><code>/v1/digest</code></a></p>
     <div class="kpis">
-      <div class="kpi"><strong>${totalOpenErrors}</strong><span>Open Error Groups</span></div>
-      <div class="kpi"><strong>${totalHumanViews}</strong><span>Human Pageviews</span></div>
-      <div class="kpi"><strong>${totalRuns}</strong><span>Tool &amp; MCP Invocations</span></div>
-      <div class="kpi"><strong>${totalUpgrades}</strong><span>Upgrade CTA Clicks</span></div>
+      <div class="kpi"><strong>${totals.openErrorGroups}</strong><span>Open Error Groups</span></div>
+      <div class="kpi"><strong>${totals.humanPageviews}</strong><span>Human Pageviews</span></div>
+      <div class="kpi"><strong>${totals.humanToolRuns}</strong><span>Real Own-Data Runs</span></div>
+      <div class="kpi"><strong>${totals.sampleRuns}</strong><span>Sample Runs</span></div>
+      <div class="kpi"><strong>${totals.mcpCalls}</strong><span>MCP Calls</span></div>
+      <div class="kpi"><strong>${totals.upgradeClicks}</strong><span>Upgrade CTA Clicks</span></div>
     </div>
 
     <h2>Per-Product Funnel &amp; Health</h2>
@@ -443,7 +453,8 @@ function renderDashboardHtml(digests: AppDigest[], sinceDay: string): string {
             <th>Open Errors</th>
             <th>Friction Hits</th>
             <th>Human Views</th>
-            <th>Tool Runs</th>
+            <th>Real Own-Data Runs <code>(real_run)</code></th>
+            <th>Sample Runs <code>(sample_run)</code></th>
             <th>MCP Calls</th>
             <th>Upgrade Clicks</th>
             <th>Paid Checkouts</th>
@@ -525,7 +536,8 @@ export default {
       }
 
       const internalHeader = request.headers.get("X-PiStack-Internal")?.toLowerCase();
-      const isInternal = body.isInternal === true || internalHeader === "1" || internalHeader === "true";
+      const isInternal =
+        body.isInternal === true || internalHeader === "1" || internalHeader === "true" || url.searchParams.has("internal", "1");
       if (isInternal && body.kind !== "funnel") {
         return Response.json({ ok: true, app }, { status: 202, headers: cors });
       }
@@ -630,17 +642,7 @@ export default {
           {
             generatedAt: new Date().toISOString(),
             sinceDay,
-            totals: {
-              openErrorGroups: digests.reduce((s, d) => s + d.openErrors.length, 0),
-              humanPageviews: digests.reduce((s, d) => s + (d.humanFunnel.pageview || 0), 0),
-              humanToolRuns: digests.reduce(
-                (s, d) => s + (d.humanFunnel.real_run || 0) + (d.humanFunnel.sample_run || 0),
-                0
-              ),
-              mcpCalls: digests.reduce((s, d) => s + (d.humanFunnel.mcp_call || 0), 0),
-              upgradeClicks: digests.reduce((s, d) => s + (d.humanFunnel.upgrade_click || 0), 0),
-              paidCheckouts: digests.reduce((s, d) => s + (d.humanFunnel.checkout_paid || 0), 0),
-            },
+            totals: digestTotals(digests),
             apps: digests,
           },
           { headers }
