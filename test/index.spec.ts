@@ -259,6 +259,9 @@ it.each(["/", "/health", "/beacon.js", "/dashboard", "/v1/digest"])("matches GET
 });
 
 it.each([
+  ["lead_intent", "leadIntents"],
+  ["upgrade_click", "upgradeClicks"],
+  ["checkout_paid", "paidCheckouts"],
   ["sample_run", "sampleRuns"],
   ["real_run", "humanToolRuns"],
   ["own_data_success", "ownDataSuccesses"],
@@ -288,7 +291,7 @@ it("excludes internal and bot own-data successes from human counts", async () =>
 it("separates real runs, own-data successes, samples and MCP calls in the dashboard summary and app row", async () => {
   const app = "clearcast-monday";
   const before = await readDigest();
-  for (const stage of ["real_run", "own_data_success", "own_data_success", "sample_run", "sample_run", "sample_run", "mcp_call"]) {
+  for (const stage of ["real_run", "own_data_success", "own_data_success", "sample_run", "sample_run", "sample_run", "mcp_call", "lead_intent", "lead_intent"]) {
     await postEvent("/v1/beacon", { app, kind: "funnel", stage, isBot: false });
   }
   const html = await (await SELF.fetch(base + "/dashboard")).text();
@@ -296,7 +299,9 @@ it("separates real runs, own-data successes, samples and MCP calls in the dashbo
   expect(html).toContain(`<strong>${before.totals.ownDataSuccesses + 2}</strong><span>Own-Data Successes</span>`);
   expect(html).toContain("<th>Own-Data Successes <code>(own_data_success)</code></th>");
   expect(html).toContain(`<strong>${before.totals.sampleRuns + 3}</strong><span>Sample Runs`);
-  expect(html).toMatch(/<th scope="row">clearcast-monday<\/th>(?:\s*<td>0<\/td>){3}\s*<td>1<\/td>\s*<td>2<\/td>\s*<td>3<\/td>\s*<td>1<\/td>/);
+  expect(html).toContain(`<strong>${before.totals.leadIntents + 2}</strong><span>Lead Intents</span>`);
+  expect(html).toMatch(/<th>Lead Intents<\/th>\s*<th>Upgrade Clicks<\/th>\s*<th>Paid Checkouts<\/th>/);
+  expect(html).toMatch(/<th scope="row">clearcast-monday<\/th>(?:\s*<td>0<\/td>){3}\s*<td>1<\/td>\s*<td>2<\/td>\s*<td>3<\/td>\s*<td>1<\/td>\s*<td>2<\/td>(?:\s*<td>0<\/td>){2}/);
 });
 
 it("keeps smoke events out of human totals, referrals, bots and issue queues", async () => {
@@ -352,7 +357,18 @@ async function runBeacon(webdriver = false, search = "", stored: string | null =
   return { sent, click };
 }
 
-it("tracks explicit upgrade clicks and prefers bounded context over the link URL", async () => {
+it("prioritizes lead markers over checkout links and explicit upgrades", async () => {
+  const { sent, click } = await runBeacon();
+  click({ "data-ops-stage": "lead_intent", href: "https://buy.polar.sh/checkout", "data-ops-context": "x".repeat(125) });
+  click({ "data-ops-lead": "", "data-ops-stage": "upgrade_click", href: "/scope" });
+  const clicks = await Promise.all(sent.slice(1).map(async blob => JSON.parse(await blob.text())));
+  expect(clicks).toMatchObject([
+    { kind: "funnel", stage: "lead_intent", context: "x".repeat(120) },
+    { kind: "funnel", stage: "lead_intent", context: "/scope" },
+  ]);
+});
+
+it("tracks explicit upgrades and Polar checkout links while ignoring pricing navigation", async () => {
   const { sent, click } = await runBeacon();
   click({ "data-ops-stage": "upgrade_click", "data-ops-context": "credits:cs5h" });
   click({ href: "https://buy.polar.sh/checkout", "data-ops-context": "x".repeat(125) });
@@ -360,7 +376,7 @@ it("tracks explicit upgrade clicks and prefers bounded context over the link URL
   click({ "data-ops-upgrade": "", href: "/plans" });
   click({ "data-ops-stage": "other" });
   const clicks = await Promise.all(sent.slice(1).map(async blob => JSON.parse(await blob.text())));
-  expect(clicks).toMatchObject(["credits:cs5h", "x".repeat(120), "/pricing", "/plans"].map(context => ({
+  expect(clicks).toMatchObject(["credits:cs5h", "x".repeat(120), "/plans"].map(context => ({
     kind: "funnel", stage: "upgrade_click", context,
   })));
 });

@@ -323,7 +323,9 @@ const BEACON_JS = `(() => {
     const href = el.getAttribute('href') || '';
     const explicitStage = el.getAttribute('data-ops-stage') || '';
     const explicitContext = el.getAttribute('data-ops-context') || '';
-    if (explicitStage === 'upgrade_click' || href.includes('buy.polar.sh') || href.includes('/pricing') || el.hasAttribute('data-ops-upgrade')) {
+    if (explicitStage === 'lead_intent' || el.hasAttribute('data-ops-lead')) {
+      send({ kind: 'funnel', stage: 'lead_intent', context: (explicitContext || href).slice(0, 120) });
+    } else if (explicitStage === 'upgrade_click' || href.includes('buy.polar.sh') || el.hasAttribute('data-ops-upgrade')) {
       send({ kind: 'funnel', stage: 'upgrade_click', context: (explicitContext || href).slice(0, 120) });
     }
     if (el.hasAttribute('data-ops-report')) {
@@ -355,6 +357,7 @@ function digestTotals(digests: AppDigest[]) {
     sampleRuns: count("sample_run"),
     ownDataSuccesses: count("own_data_success"),
     mcpCalls: count("mcp_call"),
+    leadIntents: count("lead_intent"),
     upgradeClicks: count("upgrade_click"),
     paidCheckouts: count("checkout_paid"),
   };
@@ -373,6 +376,7 @@ function renderDashboardHtml(digests: AppDigest[], sinceDay: string): string {
         <td>${d.humanFunnel.own_data_success || 0}</td>
         <td>${d.humanFunnel.sample_run || 0}</td>
         <td>${d.humanFunnel.mcp_call || 0}</td>
+        <td>${d.humanFunnel.lead_intent || 0}</td>
         <td>${d.humanFunnel.upgrade_click || 0}</td>
         <td>${d.humanFunnel.checkout_paid || 0}</td>
         <td>${d.botHits}</td>
@@ -446,7 +450,9 @@ function renderDashboardHtml(digests: AppDigest[], sinceDay: string): string {
       <div class="kpi"><strong>${totals.ownDataSuccesses}</strong><span>Own-Data Successes</span></div>
       <div class="kpi"><strong>${totals.sampleRuns}</strong><span>Sample Runs</span></div>
       <div class="kpi"><strong>${totals.mcpCalls}</strong><span>MCP Calls</span></div>
+      <div class="kpi"><strong>${totals.leadIntents}</strong><span>Lead Intents</span></div>
       <div class="kpi"><strong>${totals.upgradeClicks}</strong><span>Upgrade CTA Clicks</span></div>
+      <div class="kpi"><strong>${totals.paidCheckouts}</strong><span>Paid Checkouts</span></div>
     </div>
 
     <h2>Per-Product Funnel &amp; Health</h2>
@@ -462,6 +468,7 @@ function renderDashboardHtml(digests: AppDigest[], sinceDay: string): string {
             <th>Own-Data Successes <code>(own_data_success)</code></th>
             <th>Sample Runs <code>(sample_run)</code></th>
             <th>MCP Calls</th>
+            <th>Lead Intents</th>
             <th>Upgrade Clicks</th>
             <th>Paid Checkouts</th>
             <th>Bot/Crawler Hits</th>
