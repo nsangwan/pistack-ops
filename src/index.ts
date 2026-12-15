@@ -28,6 +28,7 @@ export type IngestEvent = {
   context?: string;
   referrer?: string;
   isBot?: boolean;
+  isInternal?: boolean;
 };
 
 type ErrorRow = {
@@ -68,6 +69,7 @@ export type AppDigest = {
   topFriction: FrictionRow[];
   humanFunnel: Record<string, number>;
   botHits: number;
+  internalHits: number;
   topReferrers: Array<{ host: string; count: number }>;
 };
 
@@ -123,6 +125,7 @@ export class OpsTelemetryDO extends DurableObject<Env> {
     context?: string;
     referrerHost?: string;
     isBot: boolean;
+    isInternal: boolean;
   }): Promise<{ ok: true }> {
     const now = new Date().toISOString();
     const day = now.slice(0, 10);
@@ -179,7 +182,7 @@ export class OpsTelemetryDO extends DurableObject<Env> {
          count = funnel_daily.count + 1`,
       day,
       stage,
-      evt.isBot ? 1 : 0,
+      evt.isInternal ? 2 : evt.isBot ? 1 : 0,
       evt.route,
       refHost
     );
@@ -197,6 +200,14 @@ export class OpsTelemetryDO extends DurableObject<Env> {
   async resolveFriction(ruleKey: string): Promise<{ resolved: boolean }> {
     this.ctx.storage.sql.exec("DELETE FROM friction_events WHERE rule_key = ?", ruleKey);
     return { resolved: true };
+  }
+
+  async clearFunnelStage(stage: string, beforeDay?: string): Promise<number> {
+    const sql = this.ctx.storage.sql;
+    const result = beforeDay
+      ? sql.exec("DELETE FROM funnel_daily WHERE stage = ? AND day < ?", stage, beforeDay)
+      : sql.exec("DELETE FROM funnel_daily WHERE stage = ?", stage);
+    return result.rowsWritten;
   }
 
   async getDigest(app: string, sinceDay: string): Promise<AppDigest> {
@@ -225,9 +236,12 @@ export class OpsTelemetryDO extends DurableObject<Env> {
     const humanFunnel: Record<string, number> = {};
     const refCounts: Record<string, number> = {};
     let botHits = 0;
+    let internalHits = 0;
 
     for (const r of funnelRows) {
-      if (r.is_bot === 1) {
+      if (r.is_bot === 2) {
+        internalHits += r.count;
+      } else if (r.is_bot === 1) {
         botHits += r.count;
       } else {
         humanFunnel[r.stage] = (humanFunnel[r.stage] || 0) + r.count;
@@ -242,7 +256,7 @@ export class OpsTelemetryDO extends DurableObject<Env> {
       .sort((a, b) => b.count - a.count)
       .slice(0, 8);
 
-    return { app, openErrors, topFriction, humanFunnel, botHits, topReferrers };
+    return { app, openErrors, topFriction, humanFunnel, botHits, internalHits, topReferrers };
   }
 }
 
@@ -261,8 +275,8 @@ function corsHeaders(origin: string | null, suffix: string): Record<string, stri
   return {
     "Access-Control-Allow-Origin": allow,
     "Access-Control-Allow-Credentials": "true",
-    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization",
+    "Access-Control-Allow-Methods": "GET, HEAD, POST, OPTIONS",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-PiStack-Internal",
     Vary: "Origin",
   };
 }
@@ -281,9 +295,13 @@ const BEACON_JS = `(() => {
   const script = document.currentScript || document.querySelector('script[data-app]');
   const app = (script && script.getAttribute('data-app')) || location.hostname.split('.')[0] || 'pistack-site';
   const endpoint = 'https://ops.preps.in/v1/beacon';
+  let isInternal = navigator.webdriver === true || new URLSearchParams(location.search).get('internal') === '1';
+  try {
+    isInternal ||= localStorage.getItem('pistack_internal') === '1';
+  } catch (_) {}
   function send(payload) {
     try {
-      const body = JSON.stringify(Object.assign({ app, route: location.pathname, referrer: document.referrer || '' }, payload));
+      const body = JSON.stringify(Object.assign({ app, isInternal, route: location.pathname, referrer: document.referrer || '' }, payload));
       if (navigator.sendBeacon) {
         navigator.sendBeacon(endpoint, new Blob([body], { type: 'application/json' }));
       } else {
@@ -458,6 +476,7 @@ function renderDashboardHtml(digests: AppDigest[], sinceDay: string): string {
 
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
+    const head = request.method === "HEAD";
     const url = new URL(request.url);
     const origin = request.headers.get("Origin");
     const suffix = env.ALLOWED_ORIGIN_SUFFIX || ".preps.in";
@@ -468,7 +487,7 @@ export default {
     }
 
     if (url.pathname === "/beacon.js") {
-      return new Response(BEACON_JS, {
+      return new Response(head ? null : BEACON_JS, {
         status: 200,
         headers: {
           "Content-Type": "application/javascript; charset=utf-8",
@@ -506,6 +525,12 @@ export default {
         return Response.json({ ok: false, error: "Invalid app or event kind" }, { status: 400, headers: cors });
       }
 
+      const internalHeader = request.headers.get("X-PiStack-Internal")?.toLowerCase();
+      const isInternal = body.isInternal === true || internalHeader === "1" || internalHeader === "true";
+      if (isInternal && body.kind !== "funnel") {
+        return Response.json({ ok: true, app }, { status: 202, headers: cors });
+      }
+
       const route = scrubPii(body.route || "/", 120) || "/";
       const message = scrubPii(body.message, 400);
       const stack = scrubPii(body.stack, 900);
@@ -531,6 +556,7 @@ export default {
         context,
         referrerHost: extractReferrerHost(body.referrer || request.headers.get("Referer") || undefined),
         isBot,
+        isInternal,
       });
 
       return Response.json({ ok: true, app, fingerprint }, { status: 202, headers: cors });
@@ -539,22 +565,55 @@ export default {
     if (url.pathname === "/v1/resolve" && request.method === "POST") {
       const adminSecret = Reflect.get(env, "OPS_ADMIN_TOKEN") as string | undefined;
       const authHeader = request.headers.get("Authorization")?.replace(/^Bearer\s+/i, "") || null;
-      if (adminSecret && !(await timingSafeMatch(authHeader, adminSecret))) {
+      if (!(await timingSafeMatch(authHeader, adminSecret))) {
         return Response.json({ ok: false, error: "Unauthorized" }, { status: 401, headers: cors });
       }
-      const payload = (await request.json()) as { app?: string; fingerprint?: string; ruleKey?: string };
-      const app = normalizeAppSlug(payload.app);
-      const { fingerprint, ruleKey } = payload;
-      if (!app || (!fingerprint && !ruleKey)) {
-        return Response.json({ ok: false, error: "Provide app and either fingerprint or ruleKey" }, { status: 400, headers: cors });
+      const payload = await request.json<Record<string, unknown>>().catch(() => null);
+      const { app: rawApp, fingerprint, ruleKey, clearFunnelStage, beforeDay } = payload ?? {};
+      const app = typeof rawApp === "string" && normalizeAppSlug(rawApp);
+      if (!app) {
+        return Response.json({ ok: false, error: "Invalid app" }, { status: 400, headers: cors });
       }
       const stub = env.OPS_DO.getByName(app);
+      if (clearFunnelStage !== undefined) {
+        if (
+          typeof clearFunnelStage !== "string" || !clearFunnelStage.trim() || clearFunnelStage.length > 48 ||
+          fingerprint !== undefined || ruleKey !== undefined
+        ) {
+          return Response.json({ ok: false, error: "Provide only a valid funnel stage" }, { status: 400, headers: cors });
+        }
+        if (beforeDay !== undefined && (
+          typeof beforeDay !== "string" || !/^\d{4}-\d{2}-\d{2}$/.test(beforeDay) ||
+          !Number.isFinite(Date.parse(beforeDay)) || new Date(beforeDay).toISOString().slice(0, 10) !== beforeDay
+        )) {
+          return Response.json({ ok: false, error: "Invalid beforeDay (YYYY-MM-DD)" }, { status: 400, headers: cors });
+        }
+        const deletedRows = await stub.clearFunnelStage(clearFunnelStage, beforeDay);
+        return Response.json({ ok: true, resolved: true, deletedRows }, { headers: cors });
+      }
+      if (
+        beforeDay !== undefined || (!fingerprint && !ruleKey) ||
+        (fingerprint !== undefined && typeof fingerprint !== "string") ||
+        (ruleKey !== undefined && typeof ruleKey !== "string")
+      ) {
+        return Response.json({ ok: false, error: "Provide fingerprint, ruleKey or clearFunnelStage" }, { status: 400, headers: cors });
+      }
       if (fingerprint) await stub.resolveError(fingerprint);
       if (ruleKey) await stub.resolveFriction(ruleKey);
       return Response.json({ ok: true, resolved: true }, { headers: cors });
     }
 
     if (url.pathname === "/v1/digest" || url.pathname === "/" || url.pathname === "/dashboard") {
+      const json = url.pathname === "/v1/digest";
+      const headers: Record<string, string> = json
+        ? { ...cors, "Content-Type": "application/json" }
+        : {
+            "Content-Type": "text/html; charset=utf-8",
+            "X-Content-Type-Options": "nosniff",
+            "X-Frame-Options": "SAMEORIGIN",
+          };
+      if (head) return new Response(null, { headers });
+
       const days = Math.min(Math.max(Number(url.searchParams.get("days") || "7"), 1), 30);
       const sinceDay = new Date(Date.now() - (days - 1) * 86400_000).toISOString().slice(0, 10);
       const extraApp = normalizeAppSlug(url.searchParams.get("app"));
@@ -567,7 +626,7 @@ export default {
         })
       );
 
-      if (url.pathname === "/v1/digest") {
+      if (json) {
         return Response.json(
           {
             generatedAt: new Date().toISOString(),
@@ -585,21 +644,15 @@ export default {
             },
             apps: digests,
           },
-          { headers: cors }
+          { headers }
         );
       }
 
-      return new Response(renderDashboardHtml(digests, sinceDay), {
-        status: 200,
-        headers: {
-          "Content-Type": "text/html; charset=utf-8",
-          "X-Content-Type-Options": "nosniff",
-          "X-Frame-Options": "SAMEORIGIN",
-        },
-      });
+      return new Response(renderDashboardHtml(digests, sinceDay), { headers });
     }
 
     if (url.pathname === "/health") {
+      if (head) return new Response(null, { headers: { "Content-Type": "application/json" } });
       return Response.json({ ok: true, service: "pistack-ops", shards: KNOWN_APPS.length });
     }
 

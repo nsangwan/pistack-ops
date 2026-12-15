@@ -1,5 +1,6 @@
 import { SELF } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
+import type { AppDigest } from "../src/index";
 import { scrubPii } from "../src/scrub";
 
 describe("pistack-ops Telemetry, Friction & Self-Healing Spine", () => {
@@ -60,7 +61,7 @@ describe("pistack-ops Telemetry, Friction & Self-Healing Spine", () => {
     // Resolve the error after self-healing fix
     const resolveRes = await SELF.fetch("https://ops.preps.in/v1/resolve", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: "Bearer test-only" },
       body: JSON.stringify({ app: "clearinvoice-eu", fingerprint }),
     });
     expect(resolveRes.status).toBe(200);
@@ -96,7 +97,7 @@ describe("pistack-ops Telemetry, Friction & Self-Healing Spine", () => {
     // The worker shares agentready friction groups across tests.
     const cleanup = await SELF.fetch("https://ops.preps.in/v1/resolve", {
       method: "POST",
-      headers: { "Content-Type": "application/json" },
+      headers: { "Content-Type": "application/json", Authorization: "Bearer test-only" },
       body: JSON.stringify({ app: "agentready", ruleKey }),
     });
     expect(cleanup.status).toBe(200);
@@ -106,12 +107,12 @@ describe("pistack-ops Telemetry, Friction & Self-Healing Spine", () => {
     expect(scrubPii(token)).toBe("[REDACTED_KEY]");
   });
 
-  it("resolves only the matching friction group and requires a ruleKey or fingerprint", async () => {
+  it("resolves only the matching friction group and rejects an empty action", async () => {
     const app = "agentready";
     const post = (path: string, fields: Record<string, string>) =>
       SELF.fetch(`https://ops.preps.in/v1/${path}`, {
         method: "POST",
-        headers: { "Content-Type": "application/json" },
+        headers: { "Content-Type": "application/json", Authorization: "Bearer test-only" },
         body: JSON.stringify({ app, ...fields }),
       });
     const frictionKeys = async () => {
@@ -197,4 +198,90 @@ describe("pistack-ops Telemetry, Friction & Self-Healing Spine", () => {
     expect(dash.status).toBe(200);
     expect(await dash.text()).toContain("TALLY_DATE_PARSE");
   });
+});
+
+const base = "https://ops.preps.in";
+const postEvent = (path: string, body: object, headers: Record<string, string> = {}) =>
+  SELF.fetch(base + path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json", ...headers },
+    body: JSON.stringify(body),
+  });
+
+async function readDigest() {
+  const response = await SELF.fetch(base + "/v1/digest");
+  return response.json<{ apps: AppDigest[]; totals: Record<string, number> }>();
+}
+
+it.each(["/", "/health", "/beacon.js", "/dashboard", "/v1/digest"])("matches GET headers for HEAD %s", async (path) => {
+  const headers = { Origin: "https://agentready.preps.in" };
+  const get = await SELF.fetch(base + path, { headers });
+  const head = await SELF.fetch(base + path, { method: "HEAD", headers });
+  expect(head.status).toBe(200);
+  expect(await head.text()).toBe("");
+  expect(Object.fromEntries(head.headers)).toEqual(Object.fromEntries(get.headers));
+});
+
+it("keeps smoke events out of human totals, referrals, bots and issue queues", async () => {
+  const app = "cleardpp";
+  const before = await readDigest();
+  const headers = { "X-PiStack-Internal": "1" };
+  const event = { app, kind: "funnel", isBot: false, referrer: "https://smoke.example/" };
+  for (const stage of ["pageview", "sample_run", "real_run", "mcp_call", "upgrade_click", "checkout_paid"]) {
+    expect((await postEvent("/v1/ingest", { ...event, stage }, headers)).status).toBe(202);
+  }
+  await postEvent("/v1/ingest", { ...event, isBot: true }, { "X-PiStack-Internal": "true" });
+  await postEvent("/v1/ingest", { ...event, isInternal: true });
+  await postEvent("/v1/beacon", { ...event, isInternal: true });
+  for (const kind of ["error", "friction"]) {
+    expect((await postEvent("/v1/ingest", { app, kind }, headers)).status).toBe(202);
+    expect((await postEvent("/v1/beacon", { app, kind, isInternal: true })).status).toBe(202);
+  }
+  const after = await readDigest();
+  expect(after.totals).toEqual(before.totals);
+  expect(after.apps.find(a => a.app === app)).toEqual({
+    app, internalHits: 9, botHits: 0, humanFunnel: {}, topReferrers: [], openErrors: [], topFriction: [],
+  });
+});
+
+it.each([
+  [true, "", null, true],
+  [false, "?internal=1", null, true],
+  [false, "", "1", true],
+  [false, "?internal=0", null, false],
+] as const)("runs beacon with webdriver=%s search=%s storage=%s", async (webdriver, search, stored, expected) => {
+  const script = await (await SELF.fetch(base + "/beacon.js")).text();
+  const sent: Blob[] = [];
+  const run = new Function("navigator", "location", "localStorage", "document", "window", script);
+  const target = { addEventListener() {} };
+  run(
+    { webdriver, sendBeacon: (_: string, blob: Blob) => sent.push(blob) },
+    { hostname: "agentready.preps.in", pathname: "/", search },
+    { getItem: (key: string) => key === "pistack_internal" ? stored : null },
+    { ...target, querySelector: () => null },
+    target
+  );
+  expect(JSON.parse(await sent[0].text())).toMatchObject({ stage: "pageview", isInternal: expected });
+});
+
+it("requires admin auth and clears only the requested app and stage before an exclusive UTC day", async () => {
+  const app = "cleardora";
+  const stage = "checkout_paid";
+  const payload = { app, clearFunnelStage: stage };
+  const clear = (extra = {}) => postEvent("/v1/resolve", { ...payload, ...extra }, { Authorization: "Bearer test-only" });
+  const today = new Date().toISOString().slice(0, 10);
+  for (const fields of [{ app, stage }, { app, stage: "pageview" }, { app: "clearcbam", stage }]) {
+    await postEvent("/v1/ingest", { ...fields, kind: "funnel", isBot: false });
+  }
+  expect((await postEvent("/v1/resolve", payload)).status).toBe(401);
+  expect((await clear({ beforeDay: "2026-02-30" })).status).toBe(400);
+  expect((await clear({ clearFunnelStage: " " })).status).toBe(400);
+  expect(await (await clear({ beforeDay: today })).json()).toMatchObject({ deletedRows: 0 });
+  const tomorrow = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
+  expect(await (await clear({ beforeDay: tomorrow })).json()).toMatchObject({ deletedRows: 1 });
+  await postEvent("/v1/ingest", { app, stage, kind: "funnel", isBot: false });
+  expect(await (await clear()).json()).toMatchObject({ resolved: true, deletedRows: 1 });
+  const { apps } = await readDigest();
+  expect(apps.find(a => a.app === app)?.humanFunnel).toEqual({ pageview: 1 });
+  expect(apps.find(a => a.app === "clearcbam")?.humanFunnel).toEqual({ checkout_paid: 1 });
 });
