@@ -64,6 +64,15 @@ type FunnelRow = {
   count: number;
 };
 
+const CONVERSION_STAGES = new Set([
+  "proof_click", "lead_intent", "upgrade_click",
+  "own_data_success", "own_data_compile_success", "checkout_paid",
+]);
+
+function compareText(a: string, b: string): number {
+  return a < b ? -1 : a > b ? 1 : 0;
+}
+
 export type AppDigest = {
   app: string;
   openErrors: ErrorRow[];
@@ -72,6 +81,8 @@ export type AppDigest = {
   botHits: number;
   internalHits: number;
   topReferrers: Array<{ host: string; count: number }>;
+  topConversionRoutes: Array<{ stage: string; route: string; count: number }>;
+  topPageRoutes: Array<{ route: string; count: number }>;
 };
 
 export class OpsTelemetryDO extends DurableObject<Env> {
@@ -236,6 +247,8 @@ export class OpsTelemetryDO extends DurableObject<Env> {
 
     const humanFunnel: Record<string, number> = {};
     const refCounts: Record<string, number> = {};
+    const conversions = new Map<string, AppDigest["topConversionRoutes"][number]>();
+    const pageCounts = new Map<string, number>();
     let botHits = 0;
     let internalHits = 0;
 
@@ -250,6 +263,17 @@ export class OpsTelemetryDO extends DurableObject<Env> {
           refCounts[r.referrer_host] = (refCounts[r.referrer_host] || 0) + r.count;
         }
       }
+
+      if (r.is_bot !== 0) continue;
+      if (r.stage === "pageview") {
+        const route = r.route.trim() || "/";
+        pageCounts.set(route, (pageCounts.get(route) ?? 0) + r.count);
+      } else if (CONVERSION_STAGES.has(r.stage)) {
+        const key = `${r.stage}\0${r.route}`;
+        const entry = conversions.get(key);
+        if (entry) entry.count += r.count;
+        else conversions.set(key, { stage: r.stage, route: r.route, count: r.count });
+      }
     }
 
     const topReferrers = Object.entries(refCounts)
@@ -257,7 +281,18 @@ export class OpsTelemetryDO extends DurableObject<Env> {
       .sort((a, b) => b.count - a.count)
       .slice(0, 8);
 
-    return { app, openErrors, topFriction, humanFunnel, botHits, internalHits, topReferrers };
+    const topConversionRoutes = Array.from(conversions.values())
+      .sort((a, b) => b.count - a.count || compareText(a.stage, b.stage) || compareText(a.route, b.route))
+      .slice(0, 12);
+
+    const topPageRoutes = Array.from(pageCounts, ([route, count]) => ({ route, count }))
+      .sort((a, b) => b.count - a.count || compareText(a.route, b.route))
+      .slice(0, 10);
+
+    return {
+      app, openErrors, topFriction, humanFunnel, botHits, internalHits, topReferrers,
+      topConversionRoutes, topPageRoutes,
+    };
   }
 }
 

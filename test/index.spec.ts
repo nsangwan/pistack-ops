@@ -282,7 +282,73 @@ it.each([
   expect(after.apps.find(a => a.app === event.app)?.humanFunnel).toEqual({ ...funnel, [stage]: (funnel[stage] || 0) + 1 });
 });
 
-it.each(["own_data_success", "own_data_compile_success", "proof_click"])("excludes internal and bot %s from human counts", async stage => {
+it("ranks human conversions by stage and route across referrers, excluding runs", async () => {
+  const app = "pistack-site";
+  const audit = "/services/billing-leakage-audit";
+  const dashboard = "/services/excel-sales-dashboard";
+  for (const [stage, route, referrer] of [
+    ["upgrade_click", dashboard],
+    ["upgrade_click", audit],
+    ["proof_click", audit],
+    ["proof_click", audit],
+    ["proof_click", audit, "https://search.example/"],
+    ["lead_intent", dashboard],
+    ["lead_intent", dashboard],
+    ["own_data_success", "/setup"],
+    ["own_data_compile_success", "/setup"],
+    ["checkout_paid", "/white-label"],
+    ["sample_run", "/samples/freshbooks"],
+    ["real_run", "/setup"],
+  ]) {
+    const event = { app, kind: "funnel", stage, route, referrer, isBot: false };
+    expect((await postEvent("/v1/ingest", event)).status).toBe(202);
+  }
+  const digest = (await readDigest()).apps.find(a => a.app === app)!;
+  expect(digest.topConversionRoutes).toEqual([
+    { stage: "proof_click", route: audit, count: 3 },
+    { stage: "lead_intent", route: dashboard, count: 2 },
+    { stage: "checkout_paid", route: "/white-label", count: 1 },
+    { stage: "own_data_compile_success", route: "/setup", count: 1 },
+    { stage: "own_data_success", route: "/setup", count: 1 },
+    { stage: "upgrade_click", route: audit, count: 1 },
+    { stage: "upgrade_click", route: dashboard, count: 1 },
+  ]);
+  expect(digest.topPageRoutes).toEqual([]);
+  expect(digest.humanFunnel).toMatchObject({ sample_run: 1, real_run: 1, upgrade_click: 2 });
+});
+
+it("combines human pageviews across referrers and groups blank routes under /", async () => {
+  const app = "clearsheet-mcp";
+  const event = { app, kind: "funnel", stage: "pageview", isBot: false };
+  for (const route of ["/setup", "/setup", "", "   ", "/white-label", "/samples/freshbooks"]) {
+    await postEvent("/v1/beacon", { ...event, route });
+  }
+  await postEvent("/v1/beacon", { ...event, route: "/setup", referrer: "https://search.example/" });
+  const digest = (await readDigest()).apps.find(a => a.app === app)!;
+  expect(digest.topPageRoutes).toEqual([
+    { route: "/setup", count: 3 },
+    { route: "/", count: 2 },
+    { route: "/samples/freshbooks", count: 1 },
+    { route: "/white-label", count: 1 },
+  ]);
+  expect(digest.topConversionRoutes).toEqual([]);
+});
+
+it("limits tied route rankings to 12 conversions and 10 pages without truncating the funnel", async () => {
+  const app = "clearapprove-monday";
+  const routes = Array.from("abcdefghijklm", letter => "/" + letter);
+  for (const route of [...routes].reverse()) {
+    for (const stage of ["pageview", "lead_intent"]) {
+      await postEvent("/v1/ingest", { app, kind: "funnel", stage, route, isBot: false });
+    }
+  }
+  const digest = (await readDigest()).apps.find(a => a.app === app)!;
+  expect(digest.topConversionRoutes.map(row => row.route)).toEqual(routes.slice(0, 12));
+  expect(digest.topPageRoutes.map(row => row.route)).toEqual(routes.slice(0, 10));
+  expect(digest.humanFunnel).toEqual({ pageview: 13, lead_intent: 13 });
+});
+
+it.each(["pageview", "own_data_success", "own_data_compile_success", "proof_click"])("excludes internal and bot %s from human counts", async stage => {
   const { totals, apps } = await readDigest();
   const event = { app: "agentready", kind: "funnel", stage };
   const before = apps.find(a => a.app === event.app)!;
@@ -343,6 +409,7 @@ it("keeps smoke events out of human totals, referrals, bots and issue queues", a
   expect(after.totals).toEqual(before.totals);
   expect(after.apps.find(a => a.app === app)).toEqual({
     app, internalHits: 12, botHits: 0, humanFunnel: {}, topReferrers: [], openErrors: [], topFriction: [],
+    topConversionRoutes: [], topPageRoutes: [],
   });
 });
 
