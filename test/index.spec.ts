@@ -9,6 +9,7 @@ describe.each([base, "https://ops.preps.in"])("CORS on %s", (host) => {
   it.each([
     "https://pistacks.com",
     "https://clearinvoice.pistacks.com",
+    "https://clearfiduciary.pistacks.com",
     "https://preps.in",
     "https://clearinvoice.preps.in",
   ])("echoes %s for credentialed requests", async (origin) => {
@@ -253,6 +254,18 @@ async function readDigest() {
   const response = await SELF.fetch(base + "/v1/digest");
   return response.json<{ apps: AppDigest[]; totals: Record<string, number> }>();
 }
+
+it("tracks clearfiduciary as shard 22 after clearbid in the default digest", async () => {
+  const health = await SELF.fetch(base + "/health");
+  expect(await health.json()).toMatchObject({ shards: 22 });
+
+  const event = { app: "clearfiduciary", kind: "funnel", stage: "sample_run", isBot: false };
+  expect((await postEvent("/v1/ingest", event)).status).toBe(202);
+  const { apps } = await readDigest();
+  expect(apps).toHaveLength(22);
+  expect(apps.slice(-2).map(a => a.app)).toEqual(["clearbid", "clearfiduciary"]);
+  expect(apps[21].humanFunnel.sample_run).toBe(1);
+});
 
 it.each(["/", "/health", "/beacon.js", "/dashboard", "/v1/digest"])("matches GET headers for HEAD %s", async (path) => {
   const headers = { Origin: "https://agentready.preps.in" };
