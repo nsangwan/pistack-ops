@@ -317,6 +317,57 @@ it("ranks human conversions by stage and route across referrers, excluding runs"
   expect(digest.humanFunnel).toMatchObject({ sample_run: 1, real_run: 1, upgrade_click: 2 });
 });
 
+it("groups only human runs by stage and scrubbed route across referrers", async () => {
+  const app = "clearsync-importer";
+  const event = { app, kind: "funnel", isBot: false };
+  for (const [stage, route, referrer] of [
+    ["sample_run", "/api/v1/map"],
+    ["real_run", "/api/v1/validate"],
+    ["real_run", "/api/v1/map"],
+    ["real_run", "/api/v1/map"],
+    ["real_run", " /api/v1/map ", "https://search.example/"],
+    ["mcp_call", "/mcp"],
+    ["mcp_call", "/mcp", "https://search.example/"],
+    ["sample_run", "/sample/12345678"],
+    ["sample_run", "/sample/87654321"],
+    ["pageview", "/api/v1/map"],
+    ["own_data_success", "/api/v1/map"],
+    ["upgrade_click", "/api/v1/map"],
+  ]) {
+    expect((await postEvent("/v1/ingest", { ...event, stage, route, referrer })).status).toBe(202);
+  }
+  for (const stage of ["real_run", "sample_run", "mcp_call"]) {
+    await postEvent("/v1/ingest", { ...event, stage, route: "/api/v1/map", isBot: true });
+    await postEvent("/v1/ingest", { ...event, stage, route: "/mcp" }, { "X-PiStack-Internal": "1" });
+  }
+  const digest = (await readDigest()).apps.find(a => a.app === app)!;
+  expect(digest.botHits).toBe(3);
+  expect(digest.internalHits).toBe(3);
+  expect(digest.topRunRoutes).toEqual([
+    { stage: "real_run", route: "/api/v1/map", count: 3 },
+    { stage: "mcp_call", route: "/mcp", count: 2 },
+    { stage: "sample_run", route: "/sample/[REDACTED_NUM]", count: 2 },
+    { stage: "real_run", route: "/api/v1/validate", count: 1 },
+    { stage: "sample_run", route: "/api/v1/map", count: 1 },
+  ]);
+});
+
+it("caps run routes at ten across stages and breaks ties by stage then route", async () => {
+  const app = "clearintake-monday";
+  const event = { app, kind: "funnel", isBot: false };
+  const routes = Array.from("abcdefghijk", letter => "/" + letter);
+  for (const route of [...routes].reverse()) {
+    await postEvent("/v1/ingest", { ...event, stage: "real_run", route });
+  }
+  await postEvent("/v1/ingest", { ...event, stage: "mcp_call", route: "/mcp" });
+  const digest = (await readDigest()).apps.find(a => a.app === app)!;
+  expect(digest.topRunRoutes).toEqual([
+    { stage: "mcp_call", route: "/mcp", count: 1 },
+    ...routes.slice(0, 9).map(route => ({ stage: "real_run", route, count: 1 })),
+  ]);
+  expect(digest.humanFunnel).toEqual({ real_run: 11, mcp_call: 1 });
+});
+
 it("combines human pageviews across referrers and groups blank routes under /", async () => {
   const app = "clearsheet-mcp";
   const event = { app, kind: "funnel", stage: "pageview", isBot: false };
@@ -409,7 +460,7 @@ it("keeps smoke events out of human totals, referrals, bots and issue queues", a
   expect(after.totals).toEqual(before.totals);
   expect(after.apps.find(a => a.app === app)).toEqual({
     app, internalHits: 12, botHits: 0, humanFunnel: {}, topReferrers: [], openErrors: [], topFriction: [],
-    topConversionRoutes: [], topPageRoutes: [],
+    topConversionRoutes: [], topRunRoutes: [], topPageRoutes: [],
   });
 });
 

@@ -64,6 +64,8 @@ type FunnelRow = {
   count: number;
 };
 
+const RUN_STAGES = new Set(["real_run", "sample_run", "mcp_call"]);
+
 const CONVERSION_STAGES = new Set([
   "proof_click", "lead_intent", "upgrade_click",
   "own_data_success", "own_data_compile_success", "checkout_paid",
@@ -82,6 +84,7 @@ export type AppDigest = {
   internalHits: number;
   topReferrers: Array<{ host: string; count: number }>;
   topConversionRoutes: Array<{ stage: string; route: string; count: number }>;
+  topRunRoutes: Array<{ stage: string; route: string; count: number }>;
   topPageRoutes: Array<{ route: string; count: number }>;
 };
 
@@ -248,6 +251,7 @@ export class OpsTelemetryDO extends DurableObject<Env> {
     const humanFunnel: Record<string, number> = {};
     const refCounts: Record<string, number> = {};
     const conversions = new Map<string, AppDigest["topConversionRoutes"][number]>();
+    const runs = new Map<string, AppDigest["topRunRoutes"][number]>();
     const pageCounts = new Map<string, number>();
     let botHits = 0;
     let internalHits = 0;
@@ -268,12 +272,17 @@ export class OpsTelemetryDO extends DurableObject<Env> {
       if (r.stage === "pageview") {
         const route = r.route.trim() || "/";
         pageCounts.set(route, (pageCounts.get(route) ?? 0) + r.count);
-      } else if (CONVERSION_STAGES.has(r.stage)) {
-        const key = `${r.stage}\0${r.route}`;
-        const entry = conversions.get(key);
-        if (entry) entry.count += r.count;
-        else conversions.set(key, { stage: r.stage, route: r.route, count: r.count });
+        continue;
       }
+
+      const isRun = RUN_STAGES.has(r.stage);
+      if (!isRun && !CONVERSION_STAGES.has(r.stage)) continue;
+      const counts = isRun ? runs : conversions;
+      const route = isRun ? r.route.trim() || "/" : r.route;
+      const key = `${r.stage}\0${route}`;
+      const entry = counts.get(key);
+      if (entry) entry.count += r.count;
+      else counts.set(key, { stage: r.stage, route, count: r.count });
     }
 
     const topReferrers = Object.entries(refCounts)
@@ -281,9 +290,10 @@ export class OpsTelemetryDO extends DurableObject<Env> {
       .sort((a, b) => b.count - a.count)
       .slice(0, 8);
 
-    const topConversionRoutes = Array.from(conversions.values())
-      .sort((a, b) => b.count - a.count || compareText(a.stage, b.stage) || compareText(a.route, b.route))
-      .slice(0, 12);
+    const rankRoutes = (counts: Map<string, AppDigest["topRunRoutes"][number]>, limit: number) =>
+      Array.from(counts.values())
+        .sort((a, b) => b.count - a.count || compareText(a.stage, b.stage) || compareText(a.route, b.route))
+        .slice(0, limit);
 
     const topPageRoutes = Array.from(pageCounts, ([route, count]) => ({ route, count }))
       .sort((a, b) => b.count - a.count || compareText(a.route, b.route))
@@ -291,7 +301,9 @@ export class OpsTelemetryDO extends DurableObject<Env> {
 
     return {
       app, openErrors, topFriction, humanFunnel, botHits, internalHits, topReferrers,
-      topConversionRoutes, topPageRoutes,
+      topConversionRoutes: rankRoutes(conversions, 12),
+      topRunRoutes: rankRoutes(runs, 10),
+      topPageRoutes,
     };
   }
 }
