@@ -14,6 +14,10 @@ export const KNOWN_APPS = [
   "clearsync-importer",
   "clearsheet-mcp",
   "pistack-site",
+  "clearpo",
+  "clearlevel",
+  "clearlease",
+  "clearcatalog",
 ] as const;
 
 export type IngestEvent = {
