@@ -69,6 +69,7 @@ type FrictionRow = {
 };
 
 type FunnelRow = {
+  last_seen: string | null;
   day: string;
   stage: string;
   is_bot: number;
@@ -84,6 +85,32 @@ const CONVERSION_STAGES = new Set([
   "own_data_success", "own_data_compile_success", "checkout_paid",
 ]);
 
+// Public ingestion accepts arbitrary strings. Only publish known dimensions.
+const PUBLIC_ROUTES = new Set([
+  "/", "/setup", "/pricing", "/white-label", "/mcp", "/api/v1/map", "/api/v1/validate",
+  "/api/v1/reconcile", "/api/v1/service-intake", "/services/billing-leakage-audit",
+  "/services/excel-sales-dashboard", "/samples/freshbooks", "/api/compile", "/api/validate",
+  "/api/verify", "/api/v1/audit", "/api/v1/check", "/api/v1/compile", "/api/v1/compile-pipeline",
+  "/api/v1/extract-statement", "/api/v1/level", "/api/v1/run-pipeline", "/api/v1/sample", "/api/v1/verify",
+]);
+const PUBLIC_HOSTS = new Set([
+  "direct", "pistacks.com", "preps.in", "google.com", "www.google.com", "www.bing.com",
+  "duckduckgo.com", "github.com", "linkedin.com", "www.linkedin.com", "t.co", "x.com",
+  "www.reddit.com", "news.ycombinator.com", "chatgpt.com", "mail.google.com",
+  ...KNOWN_APPS.flatMap(app => [app, app.replace(/-monday$|-eu$/, "")])
+    .flatMap(name => [name + ".pistacks.com", name + ".preps.in"]),
+]);
+
+type RecentRow = {
+  ts: string;
+  stage: string;
+  route: string;
+  referrer_host: string;
+  country: string | null;
+  is_internal: number;
+  is_bot: number;
+};
+
 function compareText(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
@@ -96,8 +123,8 @@ export type AppDigest = {
   botHits: number;
   internalHits: number;
   topReferrers: Array<{ host: string; count: number }>;
-  topConversionRoutes: Array<{ stage: string; route: string; count: number }>;
-  topRunRoutes: Array<{ stage: string; route: string; count: number }>;
+  topConversionRoutes: Array<{ stage: string; route: string; count: number; lastSeen: string | null }>;
+  topRunRoutes: Array<{ stage: string; route: string; count: number; lastSeen: string | null }>;
   topPageRoutes: Array<{ route: string; count: number }>;
 };
 
@@ -127,6 +154,16 @@ export class OpsTelemetryDO extends DurableObject<Env> {
           last_context TEXT NOT NULL,
           last_seen TEXT NOT NULL
         );
+        CREATE TABLE IF NOT EXISTS funnel_events (
+          ts TEXT NOT NULL,
+          stage TEXT NOT NULL,
+          route TEXT NOT NULL,
+          referrer_host TEXT NOT NULL,
+          country TEXT,
+          is_internal INTEGER NOT NULL,
+          is_bot INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS funnel_events_ts ON funnel_events(ts);
         CREATE TABLE IF NOT EXISTS funnel_daily (
           day TEXT NOT NULL,
           stage TEXT NOT NULL,
@@ -137,6 +174,10 @@ export class OpsTelemetryDO extends DurableObject<Env> {
           PRIMARY KEY (day, stage, is_bot, route, referrer_host)
         );
       `);
+      const sql = this.ctx.storage.sql;
+      if (!sql.exec("PRAGMA table_info(funnel_daily)").toArray().some(col => col.name === "last_seen")) {
+        sql.exec("ALTER TABLE funnel_daily ADD COLUMN last_seen TEXT");
+      }
     });
   }
 
@@ -152,6 +193,7 @@ export class OpsTelemetryDO extends DurableObject<Env> {
     stack?: string;
     context?: string;
     referrerHost?: string;
+    country?: string;
     isBot: boolean;
     isInternal: boolean;
   }): Promise<{ ok: true }> {
@@ -204,16 +246,28 @@ export class OpsTelemetryDO extends DurableObject<Env> {
     const stage = (evt.stage || "pageview").slice(0, 48);
     const refHost = (evt.referrerHost || "direct").slice(0, 80);
     this.ctx.storage.sql.exec(
-      `INSERT INTO funnel_daily (day, stage, is_bot, route, referrer_host, count)
-       VALUES (?, ?, ?, ?, ?, 1)
+      `INSERT INTO funnel_daily (day, stage, is_bot, route, referrer_host, count, last_seen)
+       VALUES (?, ?, ?, ?, ?, 1, ?)
        ON CONFLICT(day, stage, is_bot, route, referrer_host) DO UPDATE SET
-         count = funnel_daily.count + 1`,
+         count = funnel_daily.count + 1, last_seen = excluded.last_seen`,
       day,
       stage,
       evt.isInternal ? 2 : evt.isBot ? 1 : 0,
       evt.route,
-      refHost
+      refHost,
+      now
     );
+    const path = evt.route.trim().split(/[?#]/, 1)[0] || "/";
+    const sql = this.ctx.storage.sql;
+    sql.exec(
+      `INSERT INTO funnel_events (ts, stage, route, referrer_host, country, is_internal, is_bot)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+      now, stage, PUBLIC_ROUTES.has(path) ? path : "[redacted]",
+      PUBLIC_HOSTS.has(refHost) ? refHost : "[redacted]",
+      evt.country && /^[A-Z]{2}$/.test(evt.country) ? evt.country : null,
+      Number(evt.isInternal), Number(evt.isBot)
+    );
+    sql.exec("DELETE FROM funnel_events WHERE ts < ?", new Date(Date.parse(now) - 29 * 86400000).toISOString().slice(0, 10));
     return { ok: true };
   }
 
@@ -235,7 +289,27 @@ export class OpsTelemetryDO extends DurableObject<Env> {
     const result = beforeDay
       ? sql.exec("DELETE FROM funnel_daily WHERE stage = ? AND day < ?", stage, beforeDay)
       : sql.exec("DELETE FROM funnel_daily WHERE stage = ?", stage);
-    return result.rowsWritten;
+    const deleted = result.rowsWritten;
+    if (beforeDay) sql.exec("DELETE FROM funnel_events WHERE stage = ? AND ts < ?", stage, beforeDay);
+    else sql.exec("DELETE FROM funnel_events WHERE stage = ?", stage);
+    return deleted;
+  }
+
+  async recentFunnel(sinceDay: string, limit: number) {
+    return this.ctx.storage.sql.exec<RecentRow>(
+      `SELECT ts, stage, route, referrer_host, country, is_internal, is_bot
+       FROM funnel_events WHERE ts >= ? ORDER BY ts DESC, rowid DESC LIMIT ?`,
+      sinceDay, limit
+    ).toArray().map(row => ({
+      ts: row.ts,
+      stage: row.stage === "pageview" || RUN_STAGES.has(row.stage) || CONVERSION_STAGES.has(row.stage)
+        ? row.stage : "[redacted]",
+      route: row.route,
+      referrer_host: row.referrer_host,
+      country: row.country,
+      is_internal: Boolean(row.is_internal),
+      is_bot: Boolean(row.is_bot),
+    }));
   }
 
   async getDigest(app: string, sinceDay: string): Promise<AppDigest> {
@@ -255,7 +329,7 @@ export class OpsTelemetryDO extends DurableObject<Env> {
 
     const funnelRows = this.ctx.storage.sql
       .exec<FunnelRow>(
-        `SELECT day, stage, is_bot, route, referrer_host, count
+        `SELECT day, stage, is_bot, route, referrer_host, count, last_seen
          FROM funnel_daily WHERE day >= ?`,
         sinceDay
       )
@@ -294,8 +368,12 @@ export class OpsTelemetryDO extends DurableObject<Env> {
       const route = isRun ? r.route.trim() || "/" : r.route;
       const key = `${r.stage}\0${route}`;
       const entry = counts.get(key);
-      if (entry) entry.count += r.count;
-      else counts.set(key, { stage: r.stage, route, count: r.count });
+      if (entry) {
+        entry.count += r.count;
+        if (r.last_seen && r.last_seen > (entry.lastSeen ?? "")) entry.lastSeen = r.last_seen;
+      } else {
+        counts.set(key, { stage: r.stage, route, count: r.count, lastSeen: r.last_seen });
+      }
     }
 
     const topReferrers = Object.entries(refCounts)
@@ -581,6 +659,12 @@ function renderDashboardHtml(digests: AppDigest[], sinceDay: string): string {
 </html>`;
 }
 
+function isAdmin(request: Request, env: Env) {
+  const secret = Reflect.get(env, "OPS_ADMIN_TOKEN") as string | undefined;
+  const provided = request.headers.get("Authorization")?.replace(/^Bearer\s+/i, "") || null;
+  return timingSafeMatch(provided, secret);
+}
+
 export default {
   async fetch(request: Request, env: Env): Promise<Response> {
     const head = request.method === "HEAD";
@@ -669,6 +753,7 @@ export default {
         stack,
         context,
         referrerHost,
+        country: typeof request.cf?.country === "string" ? request.cf.country : undefined,
         isBot,
         isInternal,
       });
@@ -676,10 +761,30 @@ export default {
       return Response.json({ ok: true, app, fingerprint }, { status: 202, headers: cors });
     }
 
+    if (url.pathname === "/v1/recent-funnel") {
+      if (request.method !== "GET") return new Response(null, { status: 405, headers: { Allow: "GET" } });
+      if (request.headers.get("X-PiStack-Internal") !== "1" && !(await isAdmin(request, env))) {
+        return Response.json({ error: "Unauthorized" }, { status: 401 });
+      }
+      const days = Number(url.searchParams.get("days") ?? 2);
+      const limit = Number(url.searchParams.get("limit") ?? 50);
+      const app = url.searchParams.get("app");
+      const apps = KNOWN_APPS.filter(name => app === null || name === app);
+      if (!apps.length || !Number.isInteger(days) || days < 1 || days > 30 ||
+          !Number.isInteger(limit) || limit < 1 || limit > 200) {
+        return Response.json({ error: "Expected a known app, days 1–30 and limit 1–200" }, { status: 400 });
+      }
+      const sinceDay = new Date(Date.now() - (days - 1) * 86400000).toISOString().slice(0, 10);
+      const shards = await Promise.all(apps.map(async name => {
+        const rows = await env.OPS_DO.getByName(name).recentFunnel(sinceDay, limit);
+        return rows.map(row => ({ app: name, ...row }));
+      }));
+      const events = shards.flat().sort((a, b) => compareText(b.ts, a.ts)).slice(0, limit);
+      return Response.json({ sinceDay, events }, { headers: { "Cache-Control": "private, no-store" } });
+    }
+
     if (url.pathname === "/v1/resolve" && request.method === "POST") {
-      const adminSecret = Reflect.get(env, "OPS_ADMIN_TOKEN") as string | undefined;
-      const authHeader = request.headers.get("Authorization")?.replace(/^Bearer\s+/i, "") || null;
-      if (!(await timingSafeMatch(authHeader, adminSecret))) {
+      if (!(await isAdmin(request, env))) {
         return Response.json({ ok: false, error: "Unauthorized" }, { status: 401, headers: cors });
       }
       const payload = await request.json<Record<string, unknown>>().catch(() => null);

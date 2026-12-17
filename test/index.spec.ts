@@ -1,4 +1,5 @@
-import { SELF } from "cloudflare:test";
+import { env } from "cloudflare:workers";
+import { SELF, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import type { AppDigest } from "../src/index";
 import { scrubPii } from "../src/scrub";
@@ -325,7 +326,7 @@ it("ranks human conversions by stage and route across referrers, excluding runs"
     expect((await postEvent("/v1/ingest", event)).status).toBe(202);
   }
   const digest = (await readDigest()).apps.find(a => a.app === app)!;
-  expect(digest.topConversionRoutes).toEqual([
+  expect(digest.topConversionRoutes).toMatchObject([
     { stage: "proof_click", route: audit, count: 3 },
     { stage: "lead_intent", route: dashboard, count: 2 },
     { stage: "checkout_paid", route: "/white-label", count: 1 },
@@ -364,7 +365,7 @@ it("groups only human runs by stage and scrubbed route across referrers", async 
   const digest = (await readDigest()).apps.find(a => a.app === app)!;
   expect(digest.botHits).toBe(3);
   expect(digest.internalHits).toBe(3);
-  expect(digest.topRunRoutes).toEqual([
+  expect(digest.topRunRoutes).toMatchObject([
     { stage: "real_run", route: "/api/v1/map", count: 3 },
     { stage: "mcp_call", route: "/mcp", count: 2 },
     { stage: "sample_run", route: "/sample/[REDACTED_NUM]", count: 2 },
@@ -382,7 +383,7 @@ it("caps run routes at ten across stages and breaks ties by stage then route", a
   }
   await postEvent("/v1/ingest", { ...event, stage: "mcp_call", route: "/mcp" });
   const digest = (await readDigest()).apps.find(a => a.app === app)!;
-  expect(digest.topRunRoutes).toEqual([
+  expect(digest.topRunRoutes).toMatchObject([
     { stage: "mcp_call", route: "/mcp", count: 1 },
     ...routes.slice(0, 9).map(route => ({ stage: "real_run", route, count: 1 })),
   ]);
@@ -591,4 +592,79 @@ it("classifies localhost and 127.0.0.1 origin or referrer hits as internal witho
   expect(after?.humanFunnel?.real_run).toBe(before?.humanFunnel?.real_run);
   expect(after?.humanFunnel?.own_data_success).toBe(before?.humanFunnel?.own_data_success);
   expect(after?.internalHits).toBe(beforeInternal + 2);
+});
+
+const recent = (query = "", headers = { "X-PiStack-Internal": "1" } as Record<string, string>) =>
+  SELF.fetch(base + "/v1/recent-funnel" + query, { headers });
+
+it("gates recent events and validates the range and app", async () => {
+  expect((await recent("", {})).status).toBe(401);
+  expect((await recent("?internal=1", { "X-PiStack-Internal": "true" })).status).toBe(401);
+  expect((await recent("", { Authorization: "Bearer test-only" })).status).toBe(200);
+  for (const query of ["?days=0", "?days=31", "?limit=201", "?limit=NaN", "?app=unknown"]) {
+    expect((await recent(query)).status).toBe(400);
+  }
+});
+
+it("exposes only safe funnel dimensions and independent internal and bot flags", async () => {
+  const app = "clearpo";
+  const event = { app, kind: "funnel", isBot: true, isInternal: true, context: "private", country: "ZZ" };
+  await postEvent("/v1/ingest", { ...event, stage: "alice@example.org", route: "/users/alice",
+    referrer: "https://alice.example.org/private" });
+  await postEvent("/v1/beacon", { ...event, route: "/setup?email=alice@example.org#private",
+    referrer: "https://user:pass@google.com/path?q=private" });
+  await new Promise(resolve => setTimeout(resolve, 10)); // Distinct millisecond across shards.
+  await postEvent("/v1/ingest", { ...event, app: "clearcatalog" });
+  const res = await recent("?app=clearpo&days=1");
+  expect(res.headers.get("Cache-Control")).toContain("no-store");
+  const { events } = await res.json<{ events: Array<{ country: string | null }> }>();
+  const fields = { app, ts: expect.stringMatching(/^\d{4}-.*Z$/), is_internal: true, is_bot: true,
+    country: events[0].country };
+  expect(fields.country).not.toBe("ZZ");
+  expect(events).toEqual([
+    { ...fields, stage: "pageview", route: "/setup", referrer_host: "google.com" },
+    { ...fields, stage: "[redacted]", route: "[redacted]", referrer_host: "[redacted]" },
+  ]);
+  expect(await (await recent("?limit=1")).json()).toMatchObject({ events: [{ app: "clearcatalog" }] });
+});
+
+it("matches digest lastSeen to the newest human event across referrers for each stage", async () => {
+  const app = "clearlease";
+  for (const stage of ["real_run", "own_data_success"]) {
+    for (const extra of [{ referrer: "https://google.com" }, {}, { isBot: true }, { isInternal: true }]) {
+      await postEvent("/v1/ingest", { app, kind: "funnel", stage, isBot: false, ...extra });
+    }
+  }
+  const { events } = await (await recent("?app=clearlease")).json<{
+    events: Array<{ ts: string; stage: string; is_bot: boolean; is_internal: boolean }>;
+  }>();
+  expect(events).toHaveLength(8);
+  expect(events.map(e => e.ts)).toEqual(events.map(e => e.ts).sort().reverse());
+  const digest = (await readDigest()).apps.find(a => a.app === app)!;
+  for (const [row] of [digest.topConversionRoutes, digest.topRunRoutes]) {
+    const latest = events.find(e => e.stage === row.stage && !e.is_bot && !e.is_internal)!;
+    expect(row.count).toBe(2);
+    expect(row.lastSeen).toBe(new Date(latest.ts).toISOString());
+  }
+  await postEvent("/v1/resolve", { app, clearFunnelStage: "real_run" }, { Authorization: "Bearer test-only" });
+  expect(await (await recent("?app=clearlease")).text()).not.toContain("real_run");
+});
+
+it("uses UTC day boundaries and leaves timestamps unknown for legacy counts", async () => {
+  const app = "cleardeduct";
+  const yesterday = new Date(Date.now() - 86400000).toISOString().slice(0, 10);
+  await runInDurableObject(env.OPS_DO.getByName(app), (_, state) => {
+    state.storage.sql.exec(
+      "INSERT INTO funnel_daily (day,stage,is_bot,route,referrer_host) VALUES (?, 'real_run', 0, '/', 'direct')",
+      yesterday
+    );
+    state.storage.sql.exec(
+      "INSERT INTO funnel_events VALUES (?, 'pageview', '/', 'direct', 'IN', 0, 0)",
+      yesterday + "T23:59:59.999Z"
+    );
+  });
+  expect(await (await recent("?app=cleardeduct&days=1")).json()).toMatchObject({ events: [] });
+  expect(await (await recent("?app=cleardeduct")).json()).toMatchObject({ events: [{ country: "IN" }] });
+  const digest = (await readDigest()).apps.find(a => a.app === app)!;
+  expect(digest.topRunRoutes).toContainEqual({ stage: "real_run", route: "/", count: 1, lastSeen: null });
 });
