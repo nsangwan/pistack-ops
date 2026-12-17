@@ -24,6 +24,9 @@ export const KNOWN_APPS = [
   "clearroof",
   "clearbid",
   "clearfiduciary",
+  "cleardraw",
+  "clearepr",
+  "clearspa",
 ] as const;
 
 export type IngestEvent = {

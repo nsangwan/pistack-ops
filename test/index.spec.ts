@@ -10,6 +10,9 @@ describe.each([base, "https://ops.preps.in"])("CORS on %s", (host) => {
     "https://pistacks.com",
     "https://clearinvoice.pistacks.com",
     "https://clearfiduciary.pistacks.com",
+    "https://cleardraw.pistacks.com",
+    "https://clearepr.pistacks.com",
+    "https://clearspa.pistacks.com",
     "https://preps.in",
     "https://clearinvoice.preps.in",
   ])("echoes %s for credentialed requests", async (origin) => {
@@ -255,16 +258,21 @@ async function readDigest() {
   return response.json<{ apps: AppDigest[]; totals: Record<string, number> }>();
 }
 
-it("tracks clearfiduciary as shard 22 after clearbid in the default digest", async () => {
+it("tracks shards 22–25 after clearbid in the default digest", async () => {
   const health = await SELF.fetch(base + "/health");
-  expect(await health.json()).toMatchObject({ shards: 22 });
+  expect(await health.json()).toMatchObject({ shards: 25 });
 
-  const event = { app: "clearfiduciary", kind: "funnel", stage: "sample_run", isBot: false };
-  expect((await postEvent("/v1/ingest", event)).status).toBe(202);
+  const shards = ["clearfiduciary", "cleardraw", "clearepr", "clearspa"];
+  for (const app of shards) {
+    const event = { app, kind: "funnel", stage: "sample_run", isBot: false };
+    expect((await postEvent("/v1/ingest", event)).status).toBe(202);
+  }
   const { apps } = await readDigest();
-  expect(apps).toHaveLength(22);
-  expect(apps.slice(-2).map(a => a.app)).toEqual(["clearbid", "clearfiduciary"]);
-  expect(apps[21].humanFunnel.sample_run).toBe(1);
+  expect(apps).toHaveLength(25);
+  expect(apps.slice(20).map(a => a.app)).toEqual(["clearbid", ...shards]);
+  for (const shard of apps.slice(21)) {
+    expect(shard.humanFunnel.sample_run).toBe(1);
+  }
 });
 
 it.each(["/", "/health", "/beacon.js", "/dashboard", "/v1/digest"])("matches GET headers for HEAD %s", async (path) => {
