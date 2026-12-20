@@ -27,6 +27,11 @@ export const KNOWN_APPS = [
   "cleardraw",
   "clearepr",
   "clearspa",
+  "prop65-catalog-watch",
+  "subguard-ca",
+  "wageproof",
+  "recallshield",
+  "abatewatch",
 ] as const;
 
 export type IngestEvent = {
@@ -97,6 +102,8 @@ const PUBLIC_HOSTS = new Set([
   "direct", "pistacks.com", "preps.in", "google.com", "www.google.com", "www.bing.com",
   "duckduckgo.com", "github.com", "linkedin.com", "www.linkedin.com", "t.co", "x.com",
   "www.reddit.com", "news.ycombinator.com", "chatgpt.com", "mail.google.com",
+  "hub.pistacks.com", "clearsheet.pistacks.com", "clearsync.pistacks.com",
+  "prop65watch.pistacks.com", "subguard.pistacks.com",
   ...KNOWN_APPS.flatMap(app => [app, app.replace(/-monday$|-eu$/, "")])
     .flatMap(name => [name + ".pistacks.com", name + ".preps.in"]),
 ]);

@@ -259,17 +259,20 @@ async function readDigest() {
   return response.json<{ apps: AppDigest[]; totals: Record<string, number> }>();
 }
 
-it("tracks shards 22–25 after clearbid in the default digest", async () => {
+it("tracks shards 22–30 after clearbid in the default digest", async () => {
   const health = await SELF.fetch(base + "/health");
-  expect(await health.json()).toMatchObject({ shards: 25 });
+  expect(await health.json()).toMatchObject({ shards: 30 });
 
-  const shards = ["clearfiduciary", "cleardraw", "clearepr", "clearspa"];
+  const shards = [
+    "clearfiduciary", "cleardraw", "clearepr", "clearspa",
+    "prop65-catalog-watch", "subguard-ca", "wageproof", "recallshield", "abatewatch",
+  ];
   for (const app of shards) {
     const event = { app, kind: "funnel", stage: "sample_run", isBot: false };
     expect((await postEvent("/v1/ingest", event)).status).toBe(202);
   }
   const { apps } = await readDigest();
-  expect(apps).toHaveLength(25);
+  expect(apps).toHaveLength(30);
   expect(apps.slice(20).map(a => a.app)).toEqual(["clearbid", ...shards]);
   for (const shard of apps.slice(21)) {
     expect(shard.humanFunnel.sample_run).toBe(1);
@@ -604,6 +607,25 @@ it("gates recent events and validates the range and app", async () => {
   for (const query of ["?days=0", "?days=31", "?limit=201", "?limit=NaN", "?app=unknown"]) {
     expect((await recent(query)).status).toBe(400);
   }
+});
+
+it.each([
+  ["prop65-catalog-watch", "prop65watch"],
+  ["subguard-ca", "subguard"],
+  ["wageproof", "wageproof"],
+  ["recallshield", "recallshield"],
+  ["abatewatch", "abatewatch"],
+  ["pistack-site", "hub"],
+  ["clearsheet-mcp", "clearsheet"],
+  ["clearsync-importer", "clearsync"],
+])("preserves the canonical referrer for %s and redacts lookalikes", async (app, label) => {
+  const host = label + ".pistacks.com";
+  for (const referrer of [host, host + ".example.org", "private." + host]) {
+    const event = { app, kind: "funnel", stage: "mcp_call", referrer: "https://" + referrer };
+    expect((await postEvent("/v1/ingest", event)).status).toBe(202);
+  }
+  const { events } = await (await recent("?limit=3&app=" + app)).json<{ events: Array<{ referrer_host: string }> }>();
+  expect(events.map(event => event.referrer_host).sort()).toEqual(["[redacted]", "[redacted]", host]);
 });
 
 it("exposes only safe funnel dimensions and independent internal and bot flags", async () => {
