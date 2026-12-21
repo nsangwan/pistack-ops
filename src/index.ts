@@ -41,6 +41,8 @@ export const KNOWN_APPS = [
 
 export type IngestEvent = {
   app: string;
+  idempotencyKey?: string;
+  eventId?: string;
   kind: "error" | "friction" | "funnel";
   route?: string;
   stage?: string;
@@ -140,11 +142,33 @@ export type AppDigest = {
   topPageRoutes: Array<{ route: string; count: number }>;
 };
 
+type StoredEvent = {
+  kind: "error" | "friction" | "funnel";
+  fingerprint?: string;
+  route: string;
+  stage?: string;
+  rule?: string;
+  category?: string;
+  errorName?: string;
+  message?: string;
+  stack?: string;
+  context?: string;
+  referrerHost?: string;
+  country?: string;
+  isBot: boolean;
+  isInternal: boolean;
+};
+
 export class OpsTelemetryDO extends DurableObject<Env> {
   constructor(ctx: DurableObjectState, env: Env) {
     super(ctx, env);
     ctx.blockConcurrencyWhile(async () => {
       this.ctx.storage.sql.exec(`
+        CREATE TABLE IF NOT EXISTS event_keys (
+          key_hash TEXT PRIMARY KEY,
+          created_at INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS event_keys_created_at ON event_keys(created_at);
         CREATE TABLE IF NOT EXISTS error_groups (
           fingerprint TEXT PRIMARY KEY,
           route TEXT NOT NULL,
@@ -193,23 +217,31 @@ export class OpsTelemetryDO extends DurableObject<Env> {
     });
   }
 
-  async recordEvent(evt: {
-    kind: "error" | "friction" | "funnel";
-    fingerprint?: string;
-    route: string;
-    stage?: string;
-    rule?: string;
-    category?: string;
-    errorName?: string;
-    message?: string;
-    stack?: string;
-    context?: string;
-    referrerHost?: string;
-    country?: string;
-    isBot: boolean;
-    isInternal: boolean;
-  }): Promise<{ ok: true }> {
-    const now = new Date().toISOString();
+  async recordEvent(evt: StoredEvent, keyHash?: string): Promise<{ ok: true; deduplicated?: true }> {
+    const now = new Date();
+    if (!keyHash) return this.#writeEvent(evt, now.toISOString());
+
+    // Each app owns one SQLite database. Roll back the claim if any event write fails.
+    return this.ctx.storage.transactionSync(() => {
+      const sql = this.ctx.storage.sql;
+      const cutoff = now.getTime() - 30 * 86400000;
+      // Bound cleanup work even after a long idle period. Expired keys are reusable immediately.
+      sql.exec(
+        "DELETE FROM event_keys WHERE rowid IN (SELECT rowid FROM event_keys WHERE created_at <= ? LIMIT 100)",
+        cutoff
+      );
+      const claim = sql.exec(
+        `INSERT INTO event_keys (key_hash, created_at) VALUES (?, ?)
+         ON CONFLICT(key_hash) DO UPDATE SET created_at = excluded.created_at
+         WHERE event_keys.created_at <= ?`,
+        keyHash, now.getTime(), cutoff
+      );
+      if (!claim.rowsWritten) return { ok: true, deduplicated: true };
+      return this.#writeEvent(evt, now.toISOString());
+    });
+  }
+
+  #writeEvent(evt: StoredEvent, now: string): { ok: true } {
     const day = now.slice(0, 10);
 
     if (evt.kind === "error") {
@@ -415,7 +447,7 @@ function corsHeaders(origin: string | null, domains: string[]): Record<string, s
   const headers: Record<string, string> = {
     "Access-Control-Allow-Credentials": "true",
     "Access-Control-Allow-Methods": "GET, HEAD, POST, OPTIONS",
-    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-PiStack-Internal",
+    "Access-Control-Allow-Headers": "Content-Type, Authorization, X-PiStack-Internal, Idempotency-Key",
     Vary: "Origin",
   };
   if (origin && URL.canParse(origin)) {
@@ -727,6 +759,11 @@ export default {
         return Response.json({ ok: false, error: "Invalid app or event kind" }, { status: 400, headers: cors });
       }
 
+      const key = request.headers.get("Idempotency-Key") ?? body.idempotencyKey ?? body.eventId;
+      if (key != null && (typeof key !== "string" || !/^[A-Za-z0-9._~:+/=|-]{1,255}$/.test(key))) {
+        return Response.json({ ok: false, error: "Invalid idempotency key" }, { status: 400, headers: cors });
+      }
+
       const referrerHost = extractReferrerHost(body.referrer || request.headers.get("Referer") || undefined);
       const originHost = extractReferrerHost(origin || undefined);
       const internalHeader = request.headers.get("X-PiStack-Internal")?.toLowerCase();
@@ -753,7 +790,7 @@ export default {
         body.kind === "error" ? await sha256Hex(`${app}::${route}::${errorName}::${message.slice(0, 120)}`) : undefined;
 
       const stub = env.OPS_DO.getByName(app);
-      await stub.recordEvent({
+      const result = await stub.recordEvent({
         kind: body.kind,
         fingerprint,
         route,
@@ -768,9 +805,9 @@ export default {
         country: typeof request.cf?.country === "string" ? request.cf.country : undefined,
         isBot,
         isInternal,
-      });
+      }, key ? await sha256Hex(key) : undefined);
 
-      return Response.json({ ok: true, app, fingerprint }, { status: 202, headers: cors });
+      return Response.json({ ...result, app, fingerprint: result.deduplicated ? undefined : fingerprint }, { status: 202, headers: cors });
     }
 
     if (url.pathname === "/v1/recent-funnel") {

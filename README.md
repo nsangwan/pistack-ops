@@ -2,6 +2,12 @@
 
 Central PII-scrubbed telemetry, contextual user-friction, human-vs-bot funnel, and self-healing queue for all PiStack applications, backed by per-product sharded SQLite Durable Objects (`OpsTelemetryDO`).
 
+## Retrying events
+
+For retries on `POST /v1/event`, `/v1/ingest`, or `/v1/beacon`, send the same `Idempotency-Key` header for each delivery of one event. The JSON fields `idempotencyKey` and `eventId` are fallbacks in that order. Use 1–255 case-sensitive ASCII letters, digits or characters from `._~:+/=|-`. Invalid keys return 400.
+
+Each app shares one key space across routes and event kinds. For 30 days from the first write, a repeated key returns 202 with `"deduplicated": true` and skips all event writes, even if the payload changes. The app stores only a key hash and timestamp and removes expired entries on keyed writes. Unkeyed deliveries count individually.
+
 ## Human funnel totals
 
 In `GET /v1/digest`, `humanToolRuns` counts only `real_run` events. Samples (`sample_run`) and MCP calls (`mcp_call`) appear separately as `sampleRuns` and `mcpCalls`. Only explicit `own_data_success` events increment `ownDataSuccesses`. Apps that send only `real_run` still contribute runs, with no inferred successes.
