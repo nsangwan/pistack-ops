@@ -259,20 +259,33 @@ async function readDigest() {
   return response.json<{ apps: AppDigest[]; totals: Record<string, number> }>();
 }
 
-it("tracks shards 22–30 after clearbid in the default digest", async () => {
+it("counts funnel posts to /v1/event in the default digest", async () => {
+  const app = "tailradar";
+  const event = { app, kind: "funnel", stage: "real_run" };
+  expect((await postEvent("/v1/event", event)).status).toBe(202);
+  expect((await postEvent("/v1/event", event, { "User-Agent": "Mozilla/5.0" })).status).toBe(202);
+  const { apps } = await readDigest();
+  expect(apps.find(row => row.app === app)).toMatchObject({
+    botHits: 1,
+    humanFunnel: { real_run: 1 },
+  });
+});
+
+it("tracks shards 22–35 after clearbid in the default digest", async () => {
   const health = await SELF.fetch(base + "/health");
-  expect(await health.json()).toMatchObject({ shards: 30 });
+  expect(await health.json()).toMatchObject({ shards: 35 });
 
   const shards = [
     "clearfiduciary", "cleardraw", "clearepr", "clearspa",
     "prop65-catalog-watch", "subguard-ca", "wageproof", "recallshield", "abatewatch",
+    "demurrageguard", "tailradar", "practicepulse", "certvault", "tikappeal",
   ];
   for (const app of shards) {
     const event = { app, kind: "funnel", stage: "sample_run", isBot: false };
     expect((await postEvent("/v1/ingest", event)).status).toBe(202);
   }
   const { apps } = await readDigest();
-  expect(apps).toHaveLength(30);
+  expect(apps).toHaveLength(35);
   expect(apps.slice(20).map(a => a.app)).toEqual(["clearbid", ...shards]);
   for (const shard of apps.slice(21)) {
     expect(shard.humanFunnel.sample_run).toBe(1);
@@ -615,6 +628,12 @@ it.each([
   ["wageproof", "wageproof"],
   ["recallshield", "recallshield"],
   ["abatewatch", "abatewatch"],
+  ["demurrageguard", "demurrageguard"],
+  ["tailradar", "tailradar"],
+  ["practicepulse", "practicepulse"],
+  ["certvault", "certvault"],
+  ["tikappeal", "tikappeal"],
+
   ["pistack-site", "hub"],
   ["clearsheet-mcp", "clearsheet"],
   ["clearsync-importer", "clearsync"],

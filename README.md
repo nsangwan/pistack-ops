@@ -8,7 +8,7 @@ In `GET /v1/digest`, `humanToolRuns` counts only `real_run` events. Samples (`sa
 
 ## Internal traffic
 
-On `POST /v1/ingest` or `POST /v1/beacon`, use `?internal=1`, `X-PiStack-Internal: 1`, `X-PiStack-Internal: true`, or JSON `"isInternal": true`. Internal funnel hits appear only in each app's `internalHits` count in `/v1/digest`. The Worker accepts and discards internal errors and friction.
+On `POST /v1/ingest`, `POST /v1/event`, or `POST /v1/beacon`, use `?internal=1`, `X-PiStack-Internal: 1`, `X-PiStack-Internal: true`, or JSON `"isInternal": true`. Internal funnel hits appear only in each app's `internalHits` count in `/v1/digest`. The Worker accepts and discards internal errors and friction.
 
 The beacon checks `navigator.webdriver === true`, the page query `?internal=1`, and local storage key `pistack_internal` set to `1` when it loads. For smoke browsers that hide WebDriver, set the query or storage flag before the script loads.
 

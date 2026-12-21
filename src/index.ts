@@ -32,6 +32,11 @@ export const KNOWN_APPS = [
   "wageproof",
   "recallshield",
   "abatewatch",
+  "demurrageguard",
+  "tailradar",
+  "practicepulse",
+  "certvault",
+  "tikappeal",
 ] as const;
 
 export type IngestEvent = {
@@ -695,7 +700,7 @@ export default {
       });
     }
 
-    if ((url.pathname === "/v1/ingest" || url.pathname === "/v1/beacon") && request.method === "POST") {
+    if (request.method === "POST" && ["/v1/ingest", "/v1/beacon", "/v1/event"].includes(url.pathname)) {
       const contentLen = Number(request.headers.get("Content-Length") || "0");
       if (contentLen > 16384) {
         return Response.json({ ok: false, error: "Payload too large" }, { status: 413, headers: cors });
