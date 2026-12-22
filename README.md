@@ -6,7 +6,7 @@ Central PII-scrubbed telemetry, contextual user-friction, human-vs-bot funnel, a
 
 For retries on `POST /v1/event`, `/v1/ingest`, or `/v1/beacon`, send the same `Idempotency-Key` header for each delivery of one event. The JSON fields `idempotencyKey` and `eventId` are fallbacks in that order. Use 1–255 case-sensitive ASCII letters, digits or characters from `._~:+/=|-`. Invalid keys return 400.
 
-Each app shares one key space across routes and event kinds. For 30 days from the first write, a repeated key returns 202 with `"deduplicated": true` and skips all event writes, even if the payload changes. The app stores only a key hash and timestamp and removes expired entries on keyed writes. Unkeyed deliveries count individually.
+Each app shares one key space across error, friction and funnel events. For 30 days from the first write, a repeated key returns 202 with `"deduplicated": true` and skips all event writes, even if the payload changes. The app stores only a key hash and timestamp and removes expired entries on keyed writes. Unkeyed deliveries count individually.
 
 ## Human funnel totals
 
@@ -37,3 +37,13 @@ Send `X-PiStack-Internal: 1` or the admin bearer token. The header is a caller a
 Each event contains `ts` (UTC receipt time), `app`, `stage`, `route`, `referrer_host`, `country` (Cloudflare request country when available, otherwise null), `is_internal` and `is_bot`. For forwarded requests, country can describe the sender. Unknown routes, stages and hosts display as `[redacted]`. Missing referrers display as `direct`. Only known apps are queryable. Stage deletion also clears matching events.
 
 Historical daily counts have no event records. Digest conversion and run routes report `lastSeen` as the latest recorded human timestamp across referrers in the window, or null for legacy counts without a timestamp.
+
+## Price feedback and real runs
+
+Send public feedback to `POST /v1/evals/price-feedback` or use `event` or `type` set to `price_feedback` on any ingestion route. Supply a lowercase app slug and an email. Optional fields are `targetPrice`, `plan`, `note` and ISO `timestamp`. The Worker accepts up to 16 KiB and 30 valid requests per client IP per minute. Feedback has its own per-app idempotency keys for the life of each entry. The digest includes `priceFeedbackCount` per app and overall.
+
+Both eval GET routes, real-run POST and the digest's latest 50 `priceFeedback` entries require exactly `X-PiStack-Internal: 1`. Anyone can supply this header. Protect these requests upstream for verified access, especially because feedback preserves contact emails and real runs can contain customer data.
+
+Send `POST /v1/evals/real-runs` with `app`, `route`, `runId`, `inputPayload`, `outputPayload`, `warnings`, `errors`, `durationMs` and optional ISO `ts`. Mark samples with `isSample` and QA or replay traffic with `isInternal`. Check the 202 response's `stored` field for exclusions and per-app run ID duplicates. The request limit is 512 KiB. Scrubbed inputs and outputs over 64 KiB each and diagnostic arrays over 8 KiB each become previews with `truncated` set to true.
+
+GET either eval route with optional `app`, inclusive ISO `since` and `limit` (1–100, default 50 for feedback or 25 for runs). The shared SQLite Durable Object returns newest entries first. Runs expire after 30 days and feedback after 180 days from event time or receipt, whichever comes first. Reads exclude expired rows and writes prune up to 100 expired rows from the corresponding table.

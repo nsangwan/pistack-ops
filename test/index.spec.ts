@@ -497,7 +497,7 @@ it("keeps smoke events out of human totals, referrals, bots and issue queues", a
   const after = await readDigest();
   expect(after.totals).toEqual(before.totals);
   expect(after.apps.find(a => a.app === app)).toEqual({
-    app, internalHits: 12, botHits: 0, humanFunnel: {}, topReferrers: [], openErrors: [], topFriction: [],
+    app, priceFeedbackCount: 0, internalHits: 12, botHits: 0, humanFunnel: {}, topReferrers: [], openErrors: [], topFriction: [],
     topConversionRoutes: [], topRunRoutes: [], topPageRoutes: [],
   });
 });

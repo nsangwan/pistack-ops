@@ -1,3 +1,4 @@
+import * as evals from "./evals";
 import { DurableObject } from "cloudflare:workers";
 import { classifyBot, normalizeAppSlug, scrubPii, sha256Hex, timingSafeMatch } from "./scrub";
 
@@ -130,6 +131,7 @@ function compareText(a: string, b: string): number {
 }
 
 export type AppDigest = {
+  priceFeedbackCount: number;
   app: string;
   openErrors: ErrorRow[];
   topFriction: FrictionRow[];
@@ -211,10 +213,27 @@ export class OpsTelemetryDO extends DurableObject<Env> {
         );
       `);
       const sql = this.ctx.storage.sql;
+      evals.initEvals(sql);
       if (!sql.exec("PRAGMA table_info(funnel_daily)").toArray().some(col => col.name === "last_seen")) {
         sql.exec("ALTER TABLE funnel_daily ADD COLUMN last_seen TEXT");
       }
     });
+  }
+
+  async saveFeedback(value: Parameters<typeof evals.saveFeedback>[1]) {
+    return evals.saveFeedback(this.ctx.storage.sql, value);
+  }
+
+  async saveRun(value: Parameters<typeof evals.saveRun>[1]) {
+    return evals.saveRun(this.ctx.storage.sql, value);
+  }
+
+  async feedbackCounts(since: string) {
+    return evals.feedbackCounts(this.ctx.storage.sql, since);
+  }
+
+  async listEvals(table: Parameters<typeof evals.listEvals>[1], filter: Parameters<typeof evals.listEvals>[2]) {
+    return evals.listEvals(this.ctx.storage.sql, table, filter);
   }
 
   async recordEvent(evt: StoredEvent, keyHash?: string): Promise<{ ok: true; deduplicated?: true }> {
@@ -435,7 +454,7 @@ export class OpsTelemetryDO extends DurableObject<Env> {
       .slice(0, 10);
 
     return {
-      app, openErrors, topFriction, humanFunnel, botHits, internalHits, topReferrers,
+      app, priceFeedbackCount: 0, openErrors, topFriction, humanFunnel, botHits, internalHits, topReferrers,
       topConversionRoutes: rankRoutes(conversions, 12),
       topRunRoutes: rankRoutes(runs, 10),
       topPageRoutes,
@@ -548,6 +567,7 @@ function esc(s: string): string {
 function digestTotals(digests: AppDigest[]) {
   const count = (stage: string) => digests.reduce((sum, d) => sum + (d.humanFunnel[stage] || 0), 0);
   return {
+    priceFeedbackCount: digests.reduce((sum, d) => sum + d.priceFeedbackCount, 0),
     openErrorGroups: digests.reduce((sum, d) => sum + d.openErrors.length, 0),
     humanPageviews: count("pageview"),
     humanToolRuns: count("real_run"),
@@ -732,36 +752,27 @@ export default {
       });
     }
 
-    if (request.method === "POST" && ["/v1/ingest", "/v1/beacon", "/v1/event"].includes(url.pathname)) {
-      const contentLen = Number(request.headers.get("Content-Length") || "0");
-      if (contentLen > 16384) {
-        return Response.json({ ok: false, error: "Payload too large" }, { status: 413, headers: cors });
-      }
-      let rawText: string;
-      try {
-        rawText = await request.text();
-      } catch {
-        return Response.json({ ok: false, error: "Unreadable body" }, { status: 400, headers: cors });
-      }
-      if (rawText.length > 16384) {
-        return Response.json({ ok: false, error: "Payload too large" }, { status: 413, headers: cors });
-      }
+    const store = () => env.OPS_DO.getByName(evals.EVAL_STORE);
+    const feedbackAlias = url.pathname === evals.PRICE;
+    if (url.pathname === evals.RUNS || (feedbackAlias && request.method !== "POST")) {
+      return evals.handleEvals(request, url, store(), cors);
+    }
 
-      let body: IngestEvent;
-      try {
-        body = JSON.parse(rawText) as IngestEvent;
-      } catch {
-        return Response.json({ ok: false, error: "Invalid JSON" }, { status: 400, headers: cors });
-      }
-
-      const app = normalizeAppSlug(body.app);
-      if (!app || !["error", "friction", "funnel"].includes(body.kind)) {
-        return Response.json({ ok: false, error: "Invalid app or event kind" }, { status: 400, headers: cors });
-      }
-
+    if (request.method === "POST" && (feedbackAlias || ["/v1/ingest", "/v1/beacon", "/v1/event"].includes(url.pathname))) {
+      const parsed = await evals.readBody(request, 16384, cors);
+      if (parsed instanceof Response) return parsed;
+      const body = parsed as IngestEvent;
       const key = request.headers.get("Idempotency-Key") ?? body.idempotencyKey ?? body.eventId;
       if (key != null && (typeof key !== "string" || !/^[A-Za-z0-9._~:+/=|-]{1,255}$/.test(key))) {
         return Response.json({ ok: false, error: "Invalid idempotency key" }, { status: 400, headers: cors });
+      }
+
+      if (feedbackAlias || parsed.event === "price_feedback" || parsed.type === "price_feedback") {
+        return evals.postFeedback(request, parsed, key, store(), cors);
+      }
+      const app = typeof body.app === "string" && normalizeAppSlug(body.app);
+      if (!app || !["error", "friction", "funnel"].includes(body.kind)) {
+        return Response.json({ ok: false, error: "Invalid app or event kind" }, { status: 400, headers: cors });
       }
 
       const referrerHost = extractReferrerHost(body.referrer || request.headers.get("Referer") || undefined);
@@ -874,7 +885,7 @@ export default {
     if (url.pathname === "/v1/digest" || url.pathname === "/" || url.pathname === "/dashboard") {
       const json = url.pathname === "/v1/digest";
       const headers: Record<string, string> = json
-        ? { ...cors, "Content-Type": "application/json" }
+        ? { ...cors, "Content-Type": "application/json", "Cache-Control": "private, no-store" }
         : {
             "Content-Type": "text/html; charset=utf-8",
             "X-Content-Type-Options": "nosniff",
@@ -887,7 +898,7 @@ export default {
       const extraApp = normalizeAppSlug(url.searchParams.get("app"));
       const apps = Array.from(new Set([...KNOWN_APPS, ...(extraApp ? [extraApp] : [])]));
 
-      const digests = await Promise.all(
+      const digests: AppDigest[] = await Promise.all(
         apps.map(async (app) => {
           const stub = env.OPS_DO.getByName(app);
           return stub.getDigest(app, sinceDay);
@@ -895,12 +906,26 @@ export default {
       );
 
       if (json) {
+        const counts = new Map((await store().feedbackCounts(sinceDay)).map(row => [row.app, row.count]));
+        for (const digest of digests) {
+          digest.priceFeedbackCount = counts.get(digest.app) ?? 0;
+          counts.delete(digest.app);
+        }
+        // Include feedback-only slugs without letting public submissions trigger extra shard RPCs.
+        for (const [app, priceFeedbackCount] of counts) {
+          digests.push({ app, priceFeedbackCount, openErrors: [], topFriction: [], humanFunnel: {},
+            botHits: 0, internalHits: 0, topReferrers: [], topConversionRoutes: [], topRunRoutes: [], topPageRoutes: [] });
+        }
+        const priceFeedback = request.headers.get("X-PiStack-Internal") === "1"
+          ? await store().listEvals("price_feedback", { app: null, since: sinceDay, limit: 50 })
+          : undefined;
         return Response.json(
           {
             generatedAt: new Date().toISOString(),
             sinceDay,
             totals: digestTotals(digests),
             apps: digests,
+            priceFeedback,
           },
           { headers }
         );
