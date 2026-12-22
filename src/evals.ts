@@ -99,6 +99,7 @@ export async function postFeedback(req: Request, body: Body, key: string | undef
     key: key ? await sha256Hex(key) : null, client,
   });
   if (result === "limited") return failure("Too many requests", 429, headers);
+  // Optional alert hook for "stored" only. Once email is bound, use ctx.waitUntil and catch send failures.
   return Response.json({ ok: true, app, deduplicated: result === "duplicate" || undefined }, { status: 202, headers });
 }
 
@@ -200,7 +201,6 @@ export function saveRun(sql: SqlStorage, run: Run) {
 export async function handleEvals(req: Request, url: URL, store: DurableObjectStub<OpsTelemetryDO>,
   cors: Record<string, string>) {
   const headers = { ...cors, "Cache-Control": "private, no-store" };
-  if (req.headers.get("X-PiStack-Internal") !== "1") return failure("Unauthorized", 401, headers);
   const runs = url.pathname === RUNS;
   if (req.method === "GET") {
     const params = url.searchParams;

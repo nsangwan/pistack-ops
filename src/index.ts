@@ -2,6 +2,13 @@ import * as evals from "./evals";
 import { DurableObject } from "cloudflare:workers";
 import { classifyBot, normalizeAppSlug, scrubPii, sha256Hex, timingSafeMatch } from "./scrub";
 
+declare global {
+  interface Env {
+    OPS_ADMIN_TOKEN?: string;
+    OPS_EVAL_INGEST_TOKEN?: string;
+  }
+}
+
 export const KNOWN_APPS = [
   "clearinvoice-eu",
   "clearrecon",
@@ -306,7 +313,7 @@ export class OpsTelemetryDO extends DurableObject<Env> {
       return { ok: true };
     }
 
-    const stage = (evt.stage || "pageview").slice(0, 48);
+    const stage = scrubPii(evt.stage || "pageview", 48);
     const refHost = (evt.referrerHost || "direct").slice(0, 80);
     this.ctx.storage.sql.exec(
       `INSERT INTO funnel_daily (day, stage, is_bot, route, referrer_host, count, last_seen)
@@ -412,7 +419,9 @@ export class OpsTelemetryDO extends DurableObject<Env> {
       } else if (r.is_bot === 1) {
         botHits += r.count;
       } else {
-        humanFunnel[r.stage] = (humanFunnel[r.stage] || 0) + r.count;
+        // Older rows may contain contact details in caller-supplied stage names.
+        const stage = scrubPii(r.stage, 48);
+        humanFunnel[stage] = (humanFunnel[stage] || 0) + r.count;
         if (r.referrer_host && r.referrer_host !== "direct") {
           refCounts[r.referrer_host] = (refCounts[r.referrer_host] || 0) + r.count;
         }
@@ -723,10 +732,12 @@ function renderDashboardHtml(digests: AppDigest[], sinceDay: string): string {
 </html>`;
 }
 
+function bearerToken(request: Request) {
+  return /^Bearer +([^\s,]+)$/i.exec(request.headers.get("Authorization") ?? "")?.[1] ?? null;
+}
+
 function isAdmin(request: Request, env: Env) {
-  const secret = Reflect.get(env, "OPS_ADMIN_TOKEN") as string | undefined;
-  const provided = request.headers.get("Authorization")?.replace(/^Bearer\s+/i, "") || null;
-  return timingSafeMatch(provided, secret);
+  return timingSafeMatch(bearerToken(request), env.OPS_ADMIN_TOKEN);
 }
 
 export default {
@@ -755,6 +766,12 @@ export default {
     const store = () => env.OPS_DO.getByName(evals.EVAL_STORE);
     const feedbackAlias = url.pathname === evals.PRICE;
     if (url.pathname === evals.RUNS || (feedbackAlias && request.method !== "POST")) {
+      const canIngest = url.pathname === evals.RUNS && request.method === "POST";
+      const [admin, ingest] = await Promise.all([
+        isAdmin(request, env),
+        canIngest && timingSafeMatch(bearerToken(request), env.OPS_EVAL_INGEST_TOKEN),
+      ]);
+      if (!admin && !ingest) return evals.failure("Unauthorized", 401, { ...cors, "Cache-Control": "private, no-store" });
       return evals.handleEvals(request, url, store(), cors);
     }
 
@@ -823,7 +840,7 @@ export default {
 
     if (url.pathname === "/v1/recent-funnel") {
       if (request.method !== "GET") return new Response(null, { status: 405, headers: { Allow: "GET" } });
-      if (request.headers.get("X-PiStack-Internal") !== "1" && !(await isAdmin(request, env))) {
+      if (!(await isAdmin(request, env))) {
         return Response.json({ error: "Unauthorized" }, { status: 401 });
       }
       const days = Number(url.searchParams.get("days") ?? 2);
@@ -916,7 +933,7 @@ export default {
           digests.push({ app, priceFeedbackCount, openErrors: [], topFriction: [], humanFunnel: {},
             botHits: 0, internalHits: 0, topReferrers: [], topConversionRoutes: [], topRunRoutes: [], topPageRoutes: [] });
         }
-        const priceFeedback = request.headers.get("X-PiStack-Internal") === "1"
+        const priceFeedback = await isAdmin(request, env)
           ? await store().listEvals("price_feedback", { app: null, since: sinceDay, limit: 50 })
           : undefined;
         return Response.json(

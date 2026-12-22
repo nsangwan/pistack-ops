@@ -32,7 +32,7 @@ The cutoff day itself is preserved. Omitting `beforeDay` deletes **all dates** f
 
 GET /v1/recent-funnel?days=2&limit=50&app=clearpo returns `{ sinceDay, events }` newest first, including bots and internal traffic. Omit app for all known apps. The defaults are two UTC calendar days including today (1–30) and 50 events overall (1–200). Each shard prunes events older than this 30-day window on its next funnel write.
 
-Send `X-PiStack-Internal: 1` or the admin bearer token. The header is a caller assertion anyone can set. Use an upstream access policy if verified identity is required. The digest remains public.
+Send the admin Bearer token. The internal header only classifies traffic.
 
 Each event contains `ts` (UTC receipt time), `app`, `stage`, `route`, `referrer_host`, `country` (Cloudflare request country when available, otherwise null), `is_internal` and `is_bot`. For forwarded requests, country can describe the sender. Unknown routes, stages and hosts display as `[redacted]`. Missing referrers display as `direct`. Only known apps are queryable. Stage deletion also clears matching events.
 
@@ -42,7 +42,10 @@ Historical daily counts have no event records. Digest conversion and run routes 
 
 Send public feedback to `POST /v1/evals/price-feedback` or use `event` or `type` set to `price_feedback` on any ingestion route. Supply a lowercase app slug and an email. Optional fields are `targetPrice`, `plan`, `note` and ISO `timestamp`. The Worker accepts up to 16 KiB and 30 valid requests per client IP per minute. Feedback has its own per-app idempotency keys for the life of each entry. The digest includes `priceFeedbackCount` per app and overall.
 
-Both eval GET routes, real-run POST and the digest's latest 50 `priceFeedback` entries require exactly `X-PiStack-Internal: 1`. Anyone can supply this header. Protect these requests upstream for verified access, especially because feedback preserves contact emails and real runs can contain customer data.
+Configure distinct Worker secrets and send them server-side as `Authorization: Bearer <token>`. Unset secrets grant no access. Keep values out of Git, Wrangler vars and browser code.
+
+- `OPS_ADMIN_TOKEN` grants both eval GETs, the latest 50 `priceFeedback` entries in the digest, recent funnel reads, resolution and real-run writes. Public digests show feedback counts without contact details or notes.
+- `OPS_EVAL_INGEST_TOKEN` grants only `POST /v1/evals/real-runs`.
 
 Send `POST /v1/evals/real-runs` with `app`, `route`, `runId`, `inputPayload`, `outputPayload`, `warnings`, `errors`, `durationMs` and optional ISO `ts`. Mark samples with `isSample` and QA or replay traffic with `isInternal`. Check the 202 response's `stored` field for exclusions and per-app run ID duplicates. The request limit is 512 KiB. Scrubbed inputs and outputs over 64 KiB each and diagnostic arrays over 8 KiB each become previews with `truncated` set to true.
 

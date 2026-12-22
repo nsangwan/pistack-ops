@@ -610,10 +610,11 @@ it("classifies localhost and 127.0.0.1 origin or referrer hits as internal witho
   expect(after?.internalHits).toBe(beforeInternal + 2);
 });
 
-const recent = (query = "", headers = { "X-PiStack-Internal": "1" } as Record<string, string>) =>
+const recent = (query = "", headers = { Authorization: "Bearer test-only" } as Record<string, string>) =>
   SELF.fetch(base + "/v1/recent-funnel" + query, { headers });
 
 it("gates recent events and validates the range and app", async () => {
+  expect((await recent("", { "X-PiStack-Internal": "1" })).status).toBe(401);
   expect((await recent("", {})).status).toBe(401);
   expect((await recent("?internal=1", { "X-PiStack-Internal": "true" })).status).toBe(401);
   expect((await recent("", { Authorization: "Bearer test-only" })).status).toBe(200);
@@ -667,6 +668,22 @@ it("exposes only safe funnel dimensions and independent internal and bot flags",
     { ...fields, stage: "[redacted]", route: "[redacted]", referrer_host: "[redacted]" },
   ]);
   expect(await (await recent("?limit=1")).json()).toMatchObject({ events: [{ app: "clearcatalog" }] });
+});
+
+it("scrubs emails from public funnel stage counts, including previously stored stages", async () => {
+  const app = "clearpo";
+  await postEvent("/v1/event", { app, kind: "funnel", stage: "new@example.org", isBot: false });
+  await runInDurableObject(env.OPS_DO.getByName(app), (_, state) => {
+    state.storage.sql.exec(
+      "INSERT INTO funnel_daily (day,stage,is_bot,route,referrer_host) VALUES (?, 'old@example.org', 0, '/', 'direct')",
+      new Date().toISOString().slice(0, 10)
+    );
+  });
+  const res = await SELF.fetch(base + "/v1/digest?days=7");
+  const { apps } = await res.json<{ apps: AppDigest[] }>();
+  const counts = apps.find(row => row.app === app)?.humanFunnel;
+  expect(counts).toMatchObject({ "[REDACTED_EMAIL]": 2 });
+  expect(JSON.stringify(counts)).not.toContain("@example.org");
 });
 
 it("matches digest lastSeen to the newest human event across referrers for each stage", async () => {
