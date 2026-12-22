@@ -1,5 +1,5 @@
 import type { OpsTelemetryDO } from "./index";
-import { normalizeAppSlug, sha256Hex } from "./scrub";
+import { normalizeAppSlug, scrubRoute, sha256Hex } from "./scrub";
 
 export const EVAL_STORE = "ops:evals";
 export const PRICE = "/v1/evals/price-feedback";
@@ -118,6 +118,9 @@ export function saveFeedback(sql: SqlStorage, f: Feedback) {
     RETURNING hits`, f.client, now, windowStart, windowStart).one();
   if (Number(rate.hits) > 30) return "limited";
   prune(sql, "price_feedback");
+  if (f.key !== null) {
+    sql.exec("DELETE FROM price_feedback WHERE app = ? AND idempotency_key = ? AND expires_at <= ?", f.app, f.key, now);
+  }
   const inserted = sql.exec(`INSERT INTO price_feedback
     (app,email,target_price,note,plan,created_at,expires_at,ts_iso,idempotency_key) VALUES (?,?,?,?,?,?,?,?,?)
     ON CONFLICT(app,idempotency_key) DO NOTHING`, f.app, f.email, f.targetPrice, f.note, f.plan, now, expiry(f.ts, 180), f.ts, f.key);
@@ -193,6 +196,7 @@ function prepareRun(body: Body) {
 type Run = { app: string; runId: string; ts: string; data: string };
 export function saveRun(sql: SqlStorage, run: Run) {
   prune(sql, "real_runs");
+  sql.exec("DELETE FROM real_runs WHERE app = ? AND run_id = ? AND expires_at <= ?", run.app, run.runId, Date.now());
   const rows = sql.exec(`INSERT INTO real_runs (app,run_id,expires_at,ts_iso,data) VALUES (?,?,?,?,?)
     ON CONFLICT(app,run_id) DO NOTHING RETURNING id`, run.app, run.runId, expiry(run.ts, 30), run.ts, run.data).toArray();
   return rows[0]?.id ?? null;
@@ -248,7 +252,7 @@ export async function handleEvals(req: Request, url: URL, store: DurableObjectSt
       (body.warnings !== undefined && !Array.isArray(body.warnings))) {
     return failure("Invalid run", 400, headers);
   }
-  const data = JSON.stringify({ app, route: redact(route), runId, durationMs: durationMs ?? null, ts, ...prepared.data });
+  const data = JSON.stringify({ app, route: redact(scrubRoute(route, 1024)), runId, durationMs: durationMs ?? null, ts, ...prepared.data });
   const id = await store.saveRun({ app, runId, ts, data });
   return accepted(id === null ? { stored: false, deduplicated: true } : { stored: true, id, app, runId });
 }

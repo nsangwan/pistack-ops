@@ -6,6 +6,13 @@ const LONG_DIGITS_RE = /\b\d{7,}\b/g;
 
 export function scrubPii(input: string | undefined | null, maxLen = 600): string {
   if (!input) return "";
+  // Decode only email candidates for detection. Malformed escapes stay literal.
+  if (input.includes("%") && (input.includes("%40") || input.includes("@"))) {
+    input = input.replace(/[A-Z0-9._%+@-]+/gi, token => {
+      const decoded = token.replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+      return decoded.match(EMAIL_RE) ? "[REDACTED_EMAIL]" : token;
+    });
+  }
   return input
     .replace(BEARER_RE, "$1 [REDACTED_TOKEN]")
     .replace(SECRET_RE, "[REDACTED_KEY]")
@@ -13,6 +20,10 @@ export function scrubPii(input: string | undefined | null, maxLen = 600): string
     .replace(IBAN_RE, "[REDACTED_IBAN]")
     .replace(LONG_DIGITS_RE, "[REDACTED_NUM]")
     .slice(0, maxLen);
+}
+
+export function scrubRoute(route: string | undefined, maxLen = 120): string {
+  return scrubPii(route?.split(/[?#]/, 1)[0].trim(), maxLen) || "/";
 }
 
 const BOT_UA_RE =

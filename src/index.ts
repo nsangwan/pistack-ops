@@ -1,6 +1,6 @@
 import * as evals from "./evals";
 import { DurableObject } from "cloudflare:workers";
-import { classifyBot, normalizeAppSlug, scrubPii, sha256Hex, timingSafeMatch } from "./scrub";
+import { classifyBot, normalizeAppSlug, scrubPii, scrubRoute, sha256Hex, timingSafeMatch } from "./scrub";
 
 declare global {
   interface Env {
@@ -269,6 +269,7 @@ export class OpsTelemetryDO extends DurableObject<Env> {
 
   #writeEvent(evt: StoredEvent, now: string): { ok: true } {
     const day = now.slice(0, 10);
+    const route = scrubRoute(evt.route);
 
     if (evt.kind === "error") {
       const fp = evt.fingerprint || "err_unknown";
@@ -282,7 +283,7 @@ export class OpsTelemetryDO extends DurableObject<Env> {
            sample_stack = CASE WHEN length(excluded.sample_stack) > 0 THEN excluded.sample_stack ELSE error_groups.sample_stack END,
            sample_context = CASE WHEN length(excluded.sample_context) > 0 THEN excluded.sample_context ELSE error_groups.sample_context END`,
         fp,
-        evt.route,
+        route,
         evt.errorName || "Error",
         evt.message || "Unhandled error",
         evt.stack || "",
@@ -294,7 +295,7 @@ export class OpsTelemetryDO extends DurableObject<Env> {
     }
 
     if (evt.kind === "friction") {
-      const key = `${evt.route}::${evt.rule || evt.category || "general"}`.slice(0, 140);
+      const key = `${route}::${evt.rule || evt.category || "general"}`.slice(0, 140);
       this.ctx.storage.sql.exec(
         `INSERT INTO friction_events (rule_key, route, category, detail, count, last_context, last_seen)
          VALUES (?, ?, ?, ?, 1, ?, ?)
@@ -304,7 +305,7 @@ export class OpsTelemetryDO extends DurableObject<Env> {
            last_context = CASE WHEN length(excluded.last_context) > 0 THEN excluded.last_context ELSE friction_events.last_context END,
            last_seen = excluded.last_seen`,
         key,
-        evt.route,
+        route,
         evt.category || "verifier_fail",
         evt.message || evt.rule || "User friction observed",
         evt.context || "",
@@ -313,7 +314,8 @@ export class OpsTelemetryDO extends DurableObject<Env> {
       return { ok: true };
     }
 
-    const stage = scrubPii(evt.stage || "pageview", 48);
+    // Resolve matches the literal stage in both tables. Redact only on output.
+    const stage = (evt.stage || "pageview").slice(0, 48);
     const refHost = (evt.referrerHost || "direct").slice(0, 80);
     this.ctx.storage.sql.exec(
       `INSERT INTO funnel_daily (day, stage, is_bot, route, referrer_host, count, last_seen)
@@ -323,16 +325,15 @@ export class OpsTelemetryDO extends DurableObject<Env> {
       day,
       stage,
       evt.isInternal ? 2 : evt.isBot ? 1 : 0,
-      evt.route,
+      route,
       refHost,
       now
     );
-    const path = evt.route.trim().split(/[?#]/, 1)[0] || "/";
     const sql = this.ctx.storage.sql;
     sql.exec(
       `INSERT INTO funnel_events (ts, stage, route, referrer_host, country, is_internal, is_bot)
        VALUES (?, ?, ?, ?, ?, ?, ?)`,
-      now, stage, PUBLIC_ROUTES.has(path) ? path : "[redacted]",
+      now, stage, PUBLIC_ROUTES.has(route) ? route : "[redacted]",
       PUBLIC_HOSTS.has(refHost) ? refHost : "[redacted]",
       evt.country && /^[A-Z]{2}$/.test(evt.country) ? evt.country : null,
       Number(evt.isInternal), Number(evt.isBot)
@@ -350,7 +351,14 @@ export class OpsTelemetryDO extends DurableObject<Env> {
   }
 
   async resolveFriction(ruleKey: string): Promise<{ resolved: boolean }> {
-    this.ctx.storage.sql.exec("DELETE FROM friction_events WHERE rule_key = ?", ruleKey);
+    const sql = this.ctx.storage.sql;
+    const legacy = /^legacy:(\d+):([a-f0-9]{24})$/.exec(ruleKey);
+    if (legacy) {
+      const [row] = sql.exec<{ rule_key: string }>("SELECT rule_key FROM friction_events WHERE rowid = ?", legacy[1]).toArray();
+      if (!row || await sha256Hex(row.rule_key) !== legacy[2]) return { resolved: false };
+      ruleKey = row.rule_key;
+    }
+    sql.exec("DELETE FROM friction_events WHERE rule_key = ?", ruleKey);
     return { resolved: true };
   }
 
@@ -390,12 +398,21 @@ export class OpsTelemetryDO extends DurableObject<Env> {
       )
       .toArray();
 
+    for (const error of openErrors) error.route = scrubRoute(error.route);
+
     const topFriction = this.ctx.storage.sql
-      .exec<FrictionRow>(
-        `SELECT rule_key, route, category, detail, count, last_context, last_seen
+      .exec<FrictionRow & { rowid: number }>(
+        `SELECT rowid, rule_key, route, category, detail, count, last_context, last_seen
          FROM friction_events ORDER BY count DESC, last_seen DESC LIMIT 15`
       )
       .toArray();
+
+    // Legacy keys embed the raw route. Keep them individually resolvable without publishing it.
+    const publicFriction = await Promise.all(topFriction.map(async ({ rowid, ...row }) => {
+      const route = scrubRoute(row.route);
+      const rule_key = route === row.route ? row.rule_key : `legacy:${rowid}:${await sha256Hex(row.rule_key)}`;
+      return { ...row, route, rule_key };
+    }));
 
     const funnelRows = this.ctx.storage.sql
       .exec<FunnelRow>(
@@ -419,7 +436,6 @@ export class OpsTelemetryDO extends DurableObject<Env> {
       } else if (r.is_bot === 1) {
         botHits += r.count;
       } else {
-        // Older rows may contain contact details in caller-supplied stage names.
         const stage = scrubPii(r.stage, 48);
         humanFunnel[stage] = (humanFunnel[stage] || 0) + r.count;
         if (r.referrer_host && r.referrer_host !== "direct") {
@@ -429,7 +445,7 @@ export class OpsTelemetryDO extends DurableObject<Env> {
 
       if (r.is_bot !== 0) continue;
       if (r.stage === "pageview") {
-        const route = r.route.trim() || "/";
+        const route = scrubRoute(r.route);
         pageCounts.set(route, (pageCounts.get(route) ?? 0) + r.count);
         continue;
       }
@@ -437,7 +453,7 @@ export class OpsTelemetryDO extends DurableObject<Env> {
       const isRun = RUN_STAGES.has(r.stage);
       if (!isRun && !CONVERSION_STAGES.has(r.stage)) continue;
       const counts = isRun ? runs : conversions;
-      const route = isRun ? r.route.trim() || "/" : r.route;
+      const route = scrubRoute(r.route);
       const key = `${r.stage}\0${route}`;
       const entry = counts.get(key);
       if (entry) {
@@ -463,7 +479,7 @@ export class OpsTelemetryDO extends DurableObject<Env> {
       .slice(0, 10);
 
     return {
-      app, priceFeedbackCount: 0, openErrors, topFriction, humanFunnel, botHits, internalHits, topReferrers,
+      app, priceFeedbackCount: 0, openErrors, topFriction: publicFriction, humanFunnel, botHits, internalHits, topReferrers,
       topConversionRoutes: rankRoutes(conversions, 12),
       topRunRoutes: rankRoutes(runs, 10),
       topPageRoutes,
@@ -806,7 +822,7 @@ export default {
         return Response.json({ ok: true, app }, { status: 202, headers: cors });
       }
 
-      const route = scrubPii(body.route || "/", 120) || "/";
+      const route = scrubRoute(body.route);
       const message = scrubPii(body.message, 400);
       const stack = scrubPii(body.stack, 900);
       const context = scrubPii(body.context, 500);

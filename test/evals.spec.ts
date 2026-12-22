@@ -230,3 +230,32 @@ it("prevents a future timestamp from extending the retention period", async () =
   });
   expect((await list(RUNS)).items).toEqual([]);
 });
+
+it("reuses expired feedback and run keys beyond the 100-row prune batch", async () => {
+  const headers = { "Idempotency-Key": "reuse" };
+  await runInDurableObject(env.OPS_DO.getByName(EVAL_STORE), (_, state) => {
+    const sql = state.storage.sql;
+    const series = "WITH RECURSIVE n(i) AS (VALUES(1) UNION ALL SELECT i+1 FROM n WHERE i<205)";
+    sql.exec(`${series} INSERT INTO price_feedback (app,email,created_at,expires_at,ts_iso)
+      SELECT 'clearpo','old@example.org',0,0,'' FROM n`);
+    sql.exec(`${series} INSERT INTO real_runs (app,run_id,expires_at,ts_iso,data)
+      SELECT 'clearpo','old-'||i,0,'','{}' FROM n`);
+  });
+  // Insert the conflicting rows after the backlog, with a later expiry.
+  await post(PRICE, { ...feedback, timestamp: ago(181) }, headers);
+  await post(RUNS, { ...run, ts: ago(31) }, ingest);
+  await runInDurableObject(env.OPS_DO.getByName(EVAL_STORE), (_, state) => {
+    for (const table of ["price_feedback", "real_runs"]) {
+      expect(state.storage.sql.exec(`SELECT COUNT(*) AS n FROM ${table}`).one().n).toBe(106);
+    }
+  });
+  expect(await (await post(PRICE, feedback, headers)).json()).not.toHaveProperty("deduplicated");
+  expect(await (await post(RUNS, run, ingest)).json()).toMatchObject({ stored: true });
+  expect((await list(PRICE)).count).toBe(1);
+  expect((await list(RUNS)).count).toBe(1);
+});
+
+it("stores only the scrubbed path for a real run", async () => {
+  await post(RUNS, { ...run, route: "/user/alice%40example.org#private?code=abc" }, ingest);
+  expect((await list(RUNS)).items[0].route).toBe("/user/[REDACTED_EMAIL]");
+});

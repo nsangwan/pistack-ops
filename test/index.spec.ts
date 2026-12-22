@@ -254,8 +254,8 @@ const postEvent = (path: string, body: object, headers: Record<string, string> =
     body: JSON.stringify(body),
   });
 
-async function readDigest() {
-  const response = await SELF.fetch(base + "/v1/digest");
+async function readDigest(app?: string) {
+  const response = await SELF.fetch(base + "/v1/digest" + (app ? "?app=" + app : ""));
   return response.json<{ apps: AppDigest[]; totals: Record<string, number> }>();
 }
 
@@ -725,4 +725,65 @@ it("uses UTC day boundaries and leaves timestamps unknown for legacy counts", as
   expect(await (await recent("?app=cleardeduct")).json()).toMatchObject({ events: [{ country: "IN" }] });
   const digest = (await readDigest()).apps.find(a => a.app === app)!;
   expect(digest.topRunRoutes).toContainEqual({ stage: "real_run", route: "/", count: 1, lastSeen: null });
+});
+
+it("scrubs encoded addresses even beside malformed percent escapes", () => {
+  expect(scrubPii("/%zz/%E0%A4%/alice%2Btag%40example%2Eorg")).toBe("/%zz/%E0%A4%/[REDACTED_EMAIL]");
+});
+
+it("stores safe routes and merges historical URL variants before ranking all funnel routes", async () => {
+  const app = "route-history";
+  const stages = ["pageview", "real_run", "upgrade_click"];
+  const route = "/user/[REDACTED_EMAIL]";
+  for (const stage of stages) {
+    const response = await postEvent("/v1/event", {
+      app, kind: "funnel", stage, isBot: false, route: "/user/new%40example.org?code=private#fragment",
+    });
+    expect(response.status).toBe(202);
+  }
+  await runInDurableObject(env.OPS_DO.getByName(app), (_, state) => {
+    const sql = state.storage.sql;
+    expect(sql.exec("SELECT DISTINCT route FROM funnel_daily").toArray()).toEqual([{ route }]);
+    for (const stage of stages) {
+      sql.exec("INSERT INTO funnel_daily (day,stage,is_bot,route,referrer_host) VALUES (?,?,0,?,'direct')",
+        new Date().toISOString().slice(0, 10), stage, "/user/old%40example.org#private");
+    }
+  });
+  const digest = (await readDigest(app)).apps.find(a => a.app === app)!;
+  for (const routes of [digest.topConversionRoutes, digest.topRunRoutes, digest.topPageRoutes]) {
+    expect(routes).toMatchObject([{ route, count: 2 }]);
+  }
+});
+
+it("hides legacy error and friction URLs while preserving friction resolution", async () => {
+  const app = "friction-history";
+  for (const kind of ["error", "friction"]) {
+    await postEvent("/v1/event", { app, kind, route: "/setup", message: "failure" });
+  }
+  await runInDurableObject(env.OPS_DO.getByName(app), (_, state) => {
+    state.storage.sql.exec("UPDATE error_groups SET route = '/setup?private'");
+    state.storage.sql.exec("UPDATE friction_events SET route = '/setup#private', rule_key = '/setup#private::general'");
+  });
+  const digest = (await readDigest(app)).apps.find(a => a.app === app)!;
+  expect(digest.openErrors[0].route).toBe("/setup");
+  expect(digest.topFriction[0].route).toBe("/setup");
+  expect(JSON.stringify(digest)).not.toContain("private");
+  await postEvent("/v1/resolve", { app, ruleKey: digest.topFriction[0].rule_key }, { Authorization: "Bearer test-only" });
+  expect((await readDigest(app)).apps.find(a => a.app === app)?.topFriction).toEqual([]);
+});
+
+it("resolves one literal stage in both tables when public labels coincide", async () => {
+  const app = "literal-stage";
+  for (const stage of ["one@example.org", "two@example.org"]) {
+    await postEvent("/v1/event", { app, kind: "funnel", stage, isBot: false });
+  }
+  const clear = await postEvent("/v1/resolve", { app, clearFunnelStage: "one@example.org" },
+    { Authorization: "Bearer test-only" });
+  expect(await clear.json()).toMatchObject({ deletedRows: 1 });
+  await runInDurableObject(env.OPS_DO.getByName(app), (_, state) => {
+    for (const table of ["funnel_daily", "funnel_events"]) {
+      expect(state.storage.sql.exec(`SELECT stage FROM ${table}`).toArray()).toEqual([{ stage: "two@example.org" }]);
+    }
+  });
+  expect((await readDigest(app)).apps.find(a => a.app === app)?.humanFunnel).toEqual({ "[REDACTED_EMAIL]": 1 });
 });
