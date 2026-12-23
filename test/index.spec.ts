@@ -2,6 +2,7 @@ import { env } from "cloudflare:workers";
 import { SELF, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import type { AppDigest } from "../src/index";
+import { trackCheckout } from "../src/hygiene";
 import { scrubPii } from "../src/scrub";
 
 const base = "https://ops.pistacks.com";
@@ -448,6 +449,7 @@ it.each(["pageview", "own_data_success", "own_data_compile_success", "proof_clic
   expect(after.totals).toEqual(totals);
   expect(after.apps.find(a => a.app === event.app)).toEqual({
     ...before, internalHits: before.internalHits + 2, botHits: before.botHits + 1,
+    directPageviews: { ...before.directPageviews, bot: before.directPageviews.bot + Number(stage === "pageview") },
   });
 });
 
@@ -497,7 +499,7 @@ it("keeps smoke events out of human totals, referrals, bots and issue queues", a
   const after = await readDigest();
   expect(after.totals).toEqual(before.totals);
   expect(after.apps.find(a => a.app === app)).toEqual({
-    app, priceFeedbackCount: 0, internalHits: 12, botHits: 0, humanFunnel: {}, topReferrers: [], openErrors: [], topFriction: [],
+    app, mcpSummary: [], directPageviews: { human: 0, bot: 0 }, priceFeedbackCount: 0, internalHits: 12, botHits: 0, humanFunnel: {}, topReferrers: [], openErrors: [], topFriction: [],
     topConversionRoutes: [], topRunRoutes: [], topPageRoutes: [],
   });
 });
@@ -786,4 +788,87 @@ it("resolves one literal stage in both tables when public labels coincide", asyn
     }
   });
   expect((await readDigest(app)).apps.find(a => a.app === app)?.humanFunnel).toEqual({ "[REDACTED_EMAIL]": 1 });
+});
+
+it("moves only the sweeping session's distinct checkout burst and retries to bots", async () => {
+  const app = "checkout-test";
+  const click = async (plan: string, sessionId = "one", extra = {}) => {
+    const res = await postEvent("/v1/event", {
+      app, stage: "upgrade_click", kind: "funnel", route: "/checkout/" + plan,
+      isBot: false, sessionId, ...extra,
+    });
+    expect(res.status).toBe(202);
+  };
+  const digest = async () => (await readDigest(app)).apps.find(d => d.app === app)!;
+  await click("a");
+  await click("a/?query");
+  await click("b");
+  await click("c", "another");
+  await click("c", "one", { isInternal: true });
+  expect((await digest()).humanFunnel.upgrade_click).toBe(4);
+  await click("c");
+  expect(await digest()).toMatchObject({
+    humanFunnel: { upgrade_click: 1 }, botHits: 4, internalHits: 1,
+    topConversionRoutes: [{ route: "/checkout/c", count: 1 }],
+  });
+  const clear = await postEvent("/v1/resolve", { app, clearFunnelStage: "upgrade_click" }, { Authorization: "Bearer test-only" });
+  expect(await clear.json()).toMatchObject({ deletedRows: 6 });
+  expect((await digest()).humanFunnel).toEqual({});
+});
+
+it("finalizes old checkout clicks and includes the exact five second boundary", async () => {
+  const app = "checkout-time";
+  const stub = env.OPS_DO.getByName(app);
+  await runInDurableObject(stub, async (_, state) => {
+    const sql = state.storage.sql;
+    for (const [ms, plan] of [[0,"b"],[1,"b"],[4500,"c"],[5001,"d"]] as const) {
+      const ts = new Date(Date.UTC(2025, 11, 22, 23, 59, 58, ms)).toISOString();
+      sql.exec("INSERT INTO funnel_events VALUES (?, 'upgrade_click', '[redacted]', 'direct', NULL, 0, 0)", ts);
+      trackCheckout(sql, "same", ts, "/checkout/" + plan, "direct");
+    }
+    expect(sql.exec("SELECT sum(is_bot) AS n FROM funnel_events").one().n).toBe(3);
+  });
+  expect(await stub.getDigest(app, "2025-12-22")).toMatchObject({ humanFunnel: { upgrade_click: 1 }, botHits: 3 });
+  await runInDurableObject(stub, async (instance, state) => {
+    await instance.alarm();
+    expect(state.storage.sql.exec("SELECT count(*) AS n FROM checkout_window").one().n).toBe(0);
+  });
+  expect(await stub.getDigest(app, "2025-12-23")).toMatchObject({ humanFunnel: {}, botHits: 2 });
+});
+
+it("summarizes only allowlisted MCP labels and accounts for missing and legacy dimensions", async () => {
+  const app = "mcp-test";
+  await runInDurableObject(env.OPS_DO.getByName(app), (_, state) => {
+    state.storage.sql.exec("INSERT INTO funnel_daily(day,stage,is_bot,route,referrer_host) VALUES (?, 'mcp_call',0,'/mcp','direct')",
+      new Date().toISOString().slice(0,10));
+  });
+  for (const extra of [
+    { clientInfo: { name: "Cursor" }, context: "tool:compile_approval_rule" },
+    { client_name: "cursor", tool_name: "compile_approval_rule" },
+    { clientInfo: { name: "private@example.biz" }, toolName: "Bearer secret", context: "private document" },
+    { clientInfo: null, context: "tool:compile_approval_rule private prompt" },
+    { isBot: true }, { isInternal: true },
+  ]) {
+    await postEvent("/v1/event", { app, kind: "funnel", stage: "mcp_call", isBot: false, ...extra });
+  }
+  const digest = (await readDigest(app)).apps.find(d => d.app === app)!;
+  expect(digest.mcpSummary).toEqual(expect.arrayContaining([
+    { client: "cursor", tool: "compile_approval_rule", count: 2 },
+    { client: "unknown", tool: "unknown", count: 3 },
+  ]));
+  expect(JSON.stringify(digest)).not.toMatch(/private|secret/);
+});
+
+it("isolates checkout IPs and never treats a shared Worker placeholder as a visitor", async () => {
+  const app = "checkout-ip";
+  for (const ip of ["192.0.2.9", "2a06:98c0:3600::103"]) {
+    for (const plan of ["a", "b", "c"]) {
+      await postEvent("/v1/event", {
+        app, kind: "funnel", stage: "upgrade_click", route: "/checkout/" + plan, isBot: false,
+      }, { "CF-Connecting-IP": ip });
+    }
+  }
+  const digest = (await readDigest(app)).apps.find(d => d.app === app)!;
+  expect(digest).toMatchObject({ humanFunnel: { upgrade_click: 3 }, botHits: 3 });
+  expect(JSON.stringify(digest)).not.toContain("192.0.2.9");
 });

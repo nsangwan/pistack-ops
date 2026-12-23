@@ -137,7 +137,15 @@ function prune(sql: SqlStorage, table: Table) {
 
 export function feedbackCounts(sql: SqlStorage, since: string) {
   return sql.exec<{app: string; count: number}>(
-    "SELECT app, COUNT(*) AS count FROM price_feedback WHERE ts_iso >= ? AND expires_at > ? GROUP BY app", since, Date.now()
+    `SELECT app, COUNT(*) AS count FROM price_feedback
+     WHERE ts_iso >= ? AND expires_at > ?
+       AND lower(trim(email)) NOT GLOB '*.invalid'
+       AND lower(substr(email, instr(email, '@') + 1)) NOT IN ('example.com','example.org','example.net')
+       AND lower(substr(email, 1, instr(email, '@') - 1)) NOT IN ('qa','test','bot')
+       AND (' ' || lower(coalesce(note, '')) || ' ') NOT GLOB '*[^a-z0-9_]qa verification[^a-z0-9_]*'
+       AND (' ' || lower(coalesce(note, '')) || ' ') NOT GLOB '*[^a-z0-9_]please disregard[^a-z0-9_]*'
+       AND (' ' || lower(coalesce(note, '')) || ' ') NOT GLOB '*[^a-z0-9_]synthetic test[^a-z0-9_]*'
+     GROUP BY app`, since, Date.now()
   ).toArray();
 }
 

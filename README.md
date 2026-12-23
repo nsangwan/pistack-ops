@@ -50,3 +50,13 @@ Configure distinct Worker secrets and send them server-side as `Authorization: B
 Send `POST /v1/evals/real-runs` with `app`, `route`, `runId`, `inputPayload`, `outputPayload`, `warnings`, `errors`, `durationMs` and optional ISO `ts`. Mark samples with `isSample` and QA or replay traffic with `isInternal`. Check the 202 response's `stored` field for exclusions and per-app run ID duplicates. The request limit is 512 KiB. Scrubbed inputs and outputs over 64 KiB each and diagnostic arrays over 8 KiB each become previews with `truncated` set to true.
 
 GET either eval route with optional `app`, inclusive ISO `since` and `limit` (1–100, default 50 for feedback or 25 for runs). The shared SQLite Durable Object returns newest entries first. Runs expire after 30 days and feedback after 180 days from event time or receipt, whichever comes first. Reads exclude expired rows and writes prune up to 100 expired rows from the corresponding table.
+
+## Digest hygiene
+
+Feedback counts exclude addresses ending in `.invalid`, the exact domains `example.com`, `example.org`, `example.net`, the exact local parts `qa`, `test`, `bot`, and notes containing “QA verification”, “Please disregard” or “synthetic test” (case-insensitive). Admin reads still include the original entries.
+
+For new human `upgrade_click` events, three distinct `/checkout/*` paths in any five seconds within one app move all matching clicks to `botHits`, including earlier clicks in the window. Send a consistent opaque `sessionId`, `fingerprint` or `ipHash` (in priority order) when forwarding. Ops otherwise uses CF-Connecting-IP when available, ignoring the shared cross-zone Worker address. An alarm finalizes pending counts and removes app-scoped hashes after the five-second window. Events without an identifier and historical aggregates remain unchanged.
+
+Per-app `mcpSummary` groups non-bot, non-internal calls by client and tool. Send `clientInfo.name` or `client_name` and `toolName` or `tool_name`. Existing exact `tool:<name>` context labels also work. Only names in src/hygiene.ts are counted by name. All other values and missing historical dimensions appear as `unknown`. Never send arguments, documents or credentials.
+
+Per-app `directPageviews` splits pageviews recorded as `direct` into human and bot counts, excluding internal traffic. Forwarders can omit the original referrer. Ops stores no raw user agents.

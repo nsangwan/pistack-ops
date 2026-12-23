@@ -1,3 +1,4 @@
+import { checkoutActor, finalizeCheckouts, mcpLabels, trackCheckout } from "./hygiene";
 import * as evals from "./evals";
 import { DurableObject } from "cloudflare:workers";
 import { classifyBot, normalizeAppSlug, scrubPii, scrubRoute, sha256Hex, timingSafeMatch } from "./scrub";
@@ -51,6 +52,13 @@ export type IngestEvent = {
   app: string;
   idempotencyKey?: string;
   eventId?: string;
+  sessionId?: string;
+  fingerprint?: string;
+  ipHash?: string;
+  clientInfo?: { name?: string };
+  client_name?: string;
+  toolName?: string;
+  tool_name?: string;
   kind: "error" | "friction" | "funnel";
   route?: string;
   stage?: string;
@@ -143,6 +151,8 @@ export type AppDigest = {
   openErrors: ErrorRow[];
   topFriction: FrictionRow[];
   humanFunnel: Record<string, number>;
+  mcpSummary: Array<{ client: string; tool: string; count: number }>;
+  directPageviews: { human: number; bot: number };
   botHits: number;
   internalHits: number;
   topReferrers: Array<{ host: string; count: number }>;
@@ -152,6 +162,8 @@ export type AppDigest = {
 };
 
 type StoredEvent = {
+  actor?: string;
+  mcp?: ReturnType<typeof mcpLabels>;
   kind: "error" | "friction" | "funnel";
   fingerprint?: string;
   route: string;
@@ -209,6 +221,14 @@ export class OpsTelemetryDO extends DurableObject<Env> {
           is_bot INTEGER NOT NULL
         );
         CREATE INDEX IF NOT EXISTS funnel_events_ts ON funnel_events(ts);
+        CREATE TABLE IF NOT EXISTS checkout_window (
+          event_id INTEGER PRIMARY KEY, actor TEXT NOT NULL, ts TEXT NOT NULL,
+          route TEXT NOT NULL, host TEXT NOT NULL, burst INTEGER NOT NULL DEFAULT 0
+        );
+        CREATE TABLE IF NOT EXISTS mcp_daily (
+          day TEXT NOT NULL, client TEXT NOT NULL, tool TEXT NOT NULL,
+          count INTEGER NOT NULL DEFAULT 1, PRIMARY KEY(day, client, tool)
+        );
         CREATE TABLE IF NOT EXISTS funnel_daily (
           day TEXT NOT NULL,
           stage TEXT NOT NULL,
@@ -245,11 +265,11 @@ export class OpsTelemetryDO extends DurableObject<Env> {
 
   async recordEvent(evt: StoredEvent, keyHash?: string): Promise<{ ok: true; deduplicated?: true }> {
     const now = new Date();
-    if (!keyHash) return this.#writeEvent(evt, now.toISOString());
 
     // Each app owns one SQLite database. Roll back the claim if any event write fails.
-    return this.ctx.storage.transactionSync(() => {
+    const result = this.ctx.storage.transactionSync(() => {
       const sql = this.ctx.storage.sql;
+      if (!keyHash) return this.#writeEvent(evt, now.toISOString());
       const cutoff = now.getTime() - 30 * 86400000;
       // Bound cleanup work even after a long idle period. Expired keys are reusable immediately.
       sql.exec(
@@ -262,8 +282,17 @@ export class OpsTelemetryDO extends DurableObject<Env> {
          WHERE event_keys.created_at <= ?`,
         keyHash, now.getTime(), cutoff
       );
-      if (!claim.rowsWritten) return { ok: true, deduplicated: true };
+      if (!claim.rowsWritten) return { ok: true, deduplicated: true } as const;
       return this.#writeEvent(evt, now.toISOString());
+    });
+    // Schedule cleanup even when this is the last click on an idle shard.
+    if (evt.actor && !("deduplicated" in result)) await this.ctx.storage.setAlarm(now.getTime() + 5001);
+    return result;
+  }
+
+  async alarm() {
+    this.ctx.storage.transactionSync(() => {
+      finalizeCheckouts(this.ctx.storage.sql, new Date(Date.now() - 5000).toISOString());
     });
   }
 
@@ -317,18 +346,6 @@ export class OpsTelemetryDO extends DurableObject<Env> {
     // Resolve matches the literal stage in both tables. Redact only on output.
     const stage = (evt.stage || "pageview").slice(0, 48);
     const refHost = (evt.referrerHost || "direct").slice(0, 80);
-    this.ctx.storage.sql.exec(
-      `INSERT INTO funnel_daily (day, stage, is_bot, route, referrer_host, count, last_seen)
-       VALUES (?, ?, ?, ?, ?, 1, ?)
-       ON CONFLICT(day, stage, is_bot, route, referrer_host) DO UPDATE SET
-         count = funnel_daily.count + 1, last_seen = excluded.last_seen`,
-      day,
-      stage,
-      evt.isInternal ? 2 : evt.isBot ? 1 : 0,
-      route,
-      refHost,
-      now
-    );
     const sql = this.ctx.storage.sql;
     sql.exec(
       `INSERT INTO funnel_events (ts, stage, route, referrer_host, country, is_internal, is_bot)
@@ -338,6 +355,27 @@ export class OpsTelemetryDO extends DurableObject<Env> {
       evt.country && /^[A-Z]{2}$/.test(evt.country) ? evt.country : null,
       Number(evt.isInternal), Number(evt.isBot)
     );
+    if (evt.actor) {
+      trackCheckout(sql, evt.actor, now, route, refHost);
+    } else {
+      sql.exec(
+        `INSERT INTO funnel_daily (day, stage, is_bot, route, referrer_host, count, last_seen)
+         VALUES (?, ?, ?, ?, ?, 1, ?)
+         ON CONFLICT(day, stage, is_bot, route, referrer_host) DO UPDATE SET
+           count = funnel_daily.count + 1, last_seen = excluded.last_seen`,
+        day,
+        stage,
+        evt.isInternal ? 2 : evt.isBot ? 1 : 0,
+        route,
+        refHost,
+        now
+      );
+    }
+    if (evt.mcp && !evt.isInternal && !evt.isBot) {
+      sql.exec(`INSERT INTO mcp_daily (day, client, tool) VALUES (?, ?, ?)
+        ON CONFLICT(day, client, tool) DO UPDATE SET count = count + 1`,
+        day, evt.mcp.client, evt.mcp.tool);
+    }
     sql.exec("DELETE FROM funnel_events WHERE ts < ?", new Date(Date.parse(now) - 29 * 86400000).toISOString().slice(0, 10));
     return { ok: true };
   }
@@ -364,12 +402,14 @@ export class OpsTelemetryDO extends DurableObject<Env> {
 
   async clearFunnelStage(stage: string, beforeDay?: string): Promise<number> {
     const sql = this.ctx.storage.sql;
+    if (stage === "upgrade_click") finalizeCheckouts(sql, beforeDay ?? "9999");
     const result = beforeDay
       ? sql.exec("DELETE FROM funnel_daily WHERE stage = ? AND day < ?", stage, beforeDay)
       : sql.exec("DELETE FROM funnel_daily WHERE stage = ?", stage);
     const deleted = result.rowsWritten;
     if (beforeDay) sql.exec("DELETE FROM funnel_events WHERE stage = ? AND ts < ?", stage, beforeDay);
     else sql.exec("DELETE FROM funnel_events WHERE stage = ?", stage);
+    if (stage === "mcp_call") sql.exec("DELETE FROM mcp_daily WHERE day < ?", beforeDay ?? "9999");
     return deleted;
   }
 
@@ -417,8 +457,11 @@ export class OpsTelemetryDO extends DurableObject<Env> {
     const funnelRows = this.ctx.storage.sql
       .exec<FunnelRow>(
         `SELECT day, stage, is_bot, route, referrer_host, count, last_seen
-         FROM funnel_daily WHERE day >= ?`,
-        sinceDay
+         FROM funnel_daily WHERE day >= ?
+         UNION ALL
+         SELECT substr(ts,1,10), 'upgrade_click', burst, route, host, 1, ts
+         FROM checkout_window WHERE ts >= ?`,
+        sinceDay, sinceDay
       )
       .toArray();
 
@@ -427,10 +470,14 @@ export class OpsTelemetryDO extends DurableObject<Env> {
     const conversions = new Map<string, AppDigest["topConversionRoutes"][number]>();
     const runs = new Map<string, AppDigest["topRunRoutes"][number]>();
     const pageCounts = new Map<string, number>();
+    const directPageviews = { human: 0, bot: 0 };
     let botHits = 0;
     let internalHits = 0;
 
     for (const r of funnelRows) {
+      if (r.stage === "pageview" && r.referrer_host === "direct" && r.is_bot !== 2) {
+        directPageviews[r.is_bot ? "bot" : "human"] += r.count;
+      }
       if (r.is_bot === 2) {
         internalHits += r.count;
       } else if (r.is_bot === 1) {
@@ -478,7 +525,18 @@ export class OpsTelemetryDO extends DurableObject<Env> {
       .sort((a, b) => b.count - a.count || compareText(a.route, b.route))
       .slice(0, 10);
 
+    const mcpSummary = this.ctx.storage.sql.exec<AppDigest["mcpSummary"][number]>(
+      `SELECT client, tool, sum(count) AS count FROM mcp_daily WHERE day >= ?
+       GROUP BY client, tool ORDER BY count DESC, client, tool`, sinceDay
+    ).toArray();
+    const legacy = (humanFunnel.mcp_call ?? 0) - mcpSummary.reduce((n, row) => n + row.count, 0);
+    if (legacy > 0) {
+      const unknown = mcpSummary.find(r => r.client === "unknown" && r.tool === "unknown");
+      if (unknown) unknown.count += legacy;
+      else mcpSummary.push({ client: "unknown", tool: "unknown", count: legacy });
+    }
     return {
+      mcpSummary, directPageviews,
       app, priceFeedbackCount: 0, openErrors, topFriction: publicFriction, humanFunnel, botHits, internalHits, topReferrers,
       topConversionRoutes: rankRoutes(conversions, 12),
       topRunRoutes: rankRoutes(runs, 10),
@@ -825,7 +883,7 @@ export default {
       const route = scrubRoute(body.route);
       const message = scrubPii(body.message, 400);
       const stack = scrubPii(body.stack, 900);
-      const context = scrubPii(body.context, 500);
+      const context = scrubPii(typeof body.context === "string" ? body.context : undefined, 500);
       const errorName = scrubPii(body.errorName, 80);
       const rule = scrubPii(body.rule, 80);
       const category = scrubPii(body.category, 60);
@@ -836,6 +894,9 @@ export default {
       const stub = env.OPS_DO.getByName(app);
       const result = await stub.recordEvent({
         kind: body.kind,
+        actor: body.kind === "funnel" && body.stage === "upgrade_click" && !isBot && !isInternal
+          && /^\/checkout\/[^/]/.test(route) ? await checkoutActor(app, body, request) : undefined,
+        mcp: body.kind === "funnel" && body.stage === "mcp_call" ? mcpLabels(body) : undefined,
         fingerprint,
         route,
         stage: body.stage,
@@ -947,7 +1008,7 @@ export default {
         // Include feedback-only slugs without letting public submissions trigger extra shard RPCs.
         for (const [app, priceFeedbackCount] of counts) {
           digests.push({ app, priceFeedbackCount, openErrors: [], topFriction: [], humanFunnel: {},
-            botHits: 0, internalHits: 0, topReferrers: [], topConversionRoutes: [], topRunRoutes: [], topPageRoutes: [] });
+            mcpSummary: [], directPageviews: { human: 0, bot: 0 }, botHits: 0, internalHits: 0, topReferrers: [], topConversionRoutes: [], topRunRoutes: [], topPageRoutes: [] });
         }
         const priceFeedback = await isAdmin(request, env)
           ? await store().listEvals("price_feedback", { app: null, since: sinceDay, limit: 50 })

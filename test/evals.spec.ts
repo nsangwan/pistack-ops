@@ -9,7 +9,7 @@ const admin = { Authorization: "Bearer test-only" };
 const ingest = { Authorization: "Bearer test-ingest" };
 const internal = { "X-PiStack-Internal": "1" };
 const origin = { Origin: "https://clearpo.pistacks.com" };
-const feedback = { app: "clearpo", email: " Buyer@Example.com ", plan: "starter", targetPrice: "$15/mo" };
+const feedback = { app: "clearpo", email: " Buyer@Example.biz ", plan: "starter", targetPrice: "$15/mo" };
 const run = { app: "clearpo", runId: "run_1", route: "/api/reconcile", durationMs: 420 };
 const ago = (days: number) => new Date(Date.now() - days * 86400000).toISOString();
 const post = (path: string, body: object, headers: Record<string, string> = {}) =>
@@ -85,7 +85,7 @@ it("deduplicates across aliases per app and limits contact details to admin resp
   await post(PRICE, { ...feedback, timestamp: ago(10) });
   const result = await list(PRICE + "?app=clearpo&limit=1&since=" + timestamp);
   expect(result.count).toBe(1);
-  expect(result.items[0]).toMatchObject({ ...feedback, ts: timestamp, email: "buyer@example.com" });
+  expect(result.items[0]).toMatchObject({ ...feedback, ts: timestamp, email: "buyer@example.biz" });
   expect(result.items[0].note).toContain("Only need 3 POs");
   expect(result.items[0].note).not.toMatch(/4111|abc123|test123/);
   const path = "/v1/digest?days=7";
@@ -258,4 +258,20 @@ it("reuses expired feedback and run keys beyond the 100-row prune batch", async 
 it("stores only the scrubbed path for a real run", async () => {
   await post(RUNS, { ...run, route: "/user/alice%40example.org#private?code=abc" }, ingest);
   expect((await list(RUNS)).items[0].route).toBe("/user/[REDACTED_EMAIL]");
+});
+
+it("excludes QA feedback from counts while retaining admin records and genuine near matches", async () => {
+  const entries = [
+    ...["a@foo.bar.invalid", "a@example.com", "b@example.org", "c@example.net",
+      "QA@customer.biz", "test@customer.biz", "bot@customer.biz",
+      "testing@customer.biz", "robot@customer.biz", "qa+buyer@customer.biz", "a@notexample.org"]
+      .map(email => ({ email })),
+    ...["For qa VERIFICATION.", "Please Disregard this", "a Synthetic Test", "synthetic testers"].map(note => ({ note })),
+  ];
+  for (const entry of entries) expect((await post(PRICE, { ...feedback, ...entry })).status).toBe(202);
+  expect((await list(PRICE)).items).toHaveLength(entries.length);
+  expect(await (await get("/v1/digest")).json()).toMatchObject({
+    totals: { priceFeedbackCount: 5 },
+    apps: expect.arrayContaining([expect.objectContaining({ app: feedback.app, priceFeedbackCount: 5 })]),
+  });
 });
