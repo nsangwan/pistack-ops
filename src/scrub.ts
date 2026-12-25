@@ -29,6 +29,14 @@ export function scrubRoute(route: string | undefined, maxLen = 120): string {
 const BOT_UA_RE =
   /bot|crawl|spider|slurp|bingpreview|headless|curl|wget|python-urllib|pistackverifier|uptimerobot|lighthouse|gtmetrix|facebookexternalhit|twitterbot|linkedinbot|claudebot|gptbot|oai-searchbot|perplexitybot/i;
 
+// HTTP libraries are normal MCP clients, but do not represent browser pageviews.
+const PAGEVIEW_AUTOMATION_RE =
+  /\b(?:python-requests|python-urllib|go-http-client|playwright|puppeteer|selenium|axios|node-fetch|curl|wget|headlesschrome|scrapy|undici|httpx|httpie|aiohttp|okhttp|postmanruntime|apache-httpclient)\b/i;
+
+export function isAutomatedPageview(userAgent: string | null): boolean {
+  return PAGEVIEW_AUTOMATION_RE.test(userAgent ?? "");
+}
+
 export function classifyBot(userAgent: string | null): boolean {
   if (!userAgent || userAgent.trim().length < 8) return true;
   return BOT_UA_RE.test(userAgent);

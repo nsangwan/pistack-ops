@@ -2,7 +2,7 @@ import { env } from "cloudflare:workers";
 import { SELF, runInDurableObject } from "cloudflare:test";
 import { describe, expect, it } from "vitest";
 import type { AppDigest } from "../src/index";
-import { trackCheckout } from "../src/hygiene";
+import { mcpLabels, trackCheckout } from "../src/hygiene";
 import { scrubPii } from "../src/scrub";
 
 const base = "https://ops.pistacks.com";
@@ -836,6 +836,56 @@ it("finalizes old checkout clicks and includes the exact five second boundary", 
   expect(await stub.getDigest(app, "2025-12-23")).toMatchObject({ humanFunnel: {}, botHits: 2 });
 });
 
+it("accepts portfolio MCP labels only as complete allowlisted names", () => {
+  const event = { app: "clearsheet-mcp", kind: "funnel", stage: "mcp_call" } as const;
+  for (const tool of [
+    "compile_verified_xlsx", "verify_spreadsheet_formulas", "verify_workbook_spec",
+    "render_verified_svg_chart", "check_credit_balance", "lookup_cosing_substance",
+    "compile_approval_rule", "verify_business_identifiers", "audit_csv_schema_drift",
+    "compile_verified_llms_txt", "map_and_compile_einvoice", "validate_dora_roi",
+    "validate_gs1_digital_link", "summarize_discrepancies", "compile_monday_formula",
+    "check_ca_cslb_license", "lookup_cbam_cn_code_rules",
+  ]) {
+    expect(mcpLabels({ ...event, toolName: tool.toUpperCase(), clientInfo: { name: "Claude-Code" } }))
+      .toEqual({ client: "claude-code", tool });
+  }
+  for (const value of [
+    "alice.smith", "alice@example.org", "https://example.org", "private_document",
+    "compile_verified_xlsx extra", "x".repeat(65), " ".repeat(65) + "cursor",
+  ]) {
+    expect(mcpLabels({ ...event, tool_name: value, client_name: value }))
+      .toEqual({ client: "unknown", tool: "unknown" });
+    expect(mcpLabels({ ...event, context: JSON.stringify({ tool: value }) }).tool).toBe("unknown");
+  }
+});
+
+it("separates automated pageviews from browsers and programmatic MCP calls", async () => {
+  const app = "pageview-test";
+  const before = await readDigest(app);
+  const event = { app, kind: "funnel", stage: "pageview", isBot: false };
+  const agents = [
+    "python-requests/2.32", "Go-http-client/2.0", "Playwright/1.50", "axios/1.8",
+    "node-fetch/3", "curl/8.0", "Wget/1.2", "Mozilla/5.0 HeadlessChrome/130.0",
+    "Scrapy/2", "undici", "python-httpx/0.28", "HTTPie/3", "Python-urllib/3",
+    "Puppeteer/21", "Selenium/4", "Python/3 aiohttp/3", "okhttp/4", "PostmanRuntime/7", "Apache-HttpClient/5",
+  ];
+  for (const ua of agents) {
+    await postEvent("/v1/event", event, { "User-Agent": ua });
+  }
+  await postEvent("/v1/event", { app, kind: "funnel" }, { "User-Agent": "python-requests/2" });
+  for (const ua of ["Mozilla/5.0 Chrome/130.0 Safari/537.36", "Mozilla/5.0 (iPhone) Version/18 Mobile Safari/604.1"]) {
+    await postEvent("/v1/event", { ...event, isBot: undefined }, { "User-Agent": ua });
+  }
+  await postEvent("/v1/event", event);
+  await postEvent("/v1/event", { ...event, stage: "mcp_call", toolName: "compile_verified_xlsx" },
+    { "User-Agent": "python-httpx/0.28" });
+  const digest = await readDigest(app);
+  const shard = digest.apps.find(d => d.app === app)!;
+  expect(shard.directPageviews).toEqual({ bot: agents.length + 1, human: 3 });
+  expect(digest.totals.humanPageviews - before.totals.humanPageviews).toBe(3);
+  expect(shard.mcpSummary).toEqual([{ client: "unknown", tool: "compile_verified_xlsx", count: 1 }]);
+});
+
 it("summarizes only allowlisted MCP labels and accounts for missing and legacy dimensions", async () => {
   const app = "mcp-test";
   await runInDurableObject(env.OPS_DO.getByName(app), (_, state) => {
@@ -846,6 +896,9 @@ it("summarizes only allowlisted MCP labels and accounts for missing and legacy d
     { clientInfo: { name: "Cursor" }, context: "tool:compile_approval_rule" },
     { client_name: "cursor", tool_name: "compile_approval_rule" },
     { clientInfo: { name: "private@example.biz" }, toolName: "Bearer secret", context: "private document" },
+    { context: "reconcile_vendor_statement" },
+    { context: "  " + JSON.stringify({ scope: "global", tool: "audit_domain_agent_readiness" }) },
+    { context: "{broken" },
     { clientInfo: null, context: "tool:compile_approval_rule private prompt" },
     { isBot: true }, { isInternal: true },
   ]) {
@@ -854,7 +907,9 @@ it("summarizes only allowlisted MCP labels and accounts for missing and legacy d
   const digest = (await readDigest(app)).apps.find(d => d.app === app)!;
   expect(digest.mcpSummary).toEqual(expect.arrayContaining([
     { client: "cursor", tool: "compile_approval_rule", count: 2 },
-    { client: "unknown", tool: "unknown", count: 3 },
+    { client: "unknown", tool: "reconcile_vendor_statement", count: 1 },
+    { client: "unknown", tool: "audit_domain_agent_readiness", count: 1 },
+    { client: "unknown", tool: "unknown", count: 4 },
   ]));
   expect(JSON.stringify(digest)).not.toMatch(/private|secret/);
 });

@@ -1,7 +1,7 @@
 import { checkoutActor, finalizeCheckouts, mcpLabels, repairCheckoutSweep, trackCheckout } from "./hygiene";
 import * as evals from "./evals";
 import { DurableObject } from "cloudflare:workers";
-import { classifyBot, normalizeAppSlug, scrubPii, scrubRoute, sha256Hex, timingSafeMatch } from "./scrub";
+import { classifyBot, isAutomatedPageview, normalizeAppSlug, scrubPii, scrubRoute, sha256Hex, timingSafeMatch } from "./scrub";
 
 declare global {
   interface Env {
@@ -894,7 +894,9 @@ export default {
       const category = scrubPii(body.category, 60);
       const checkout = body.kind === "funnel" && body.stage === "upgrade_click" && /^\/checkout\/[^/]/.test(route);
       const ua = request.headers.get("User-Agent");
-      const isBot = (checkout && /^(?:curl|wget|python-requests|httpie)\//i.test(ua ?? ""))
+      const pageview = body.kind === "funnel" && (!body.stage || body.stage === "pageview");
+      const isBot = (pageview && isAutomatedPageview(ua))
+        || (checkout && /^(?:curl|wget|python-requests|httpie)\//i.test(ua ?? ""))
         || (typeof body.isBot === "boolean" ? body.isBot : classifyBot(ua));
       const fingerprint =
         body.kind === "error" ? await sha256Hex(`${app}::${route}::${errorName}::${message.slice(0, 120)}`) : undefined;

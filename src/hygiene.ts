@@ -7,22 +7,46 @@ const clients = new Set([
   "gemini-cli", "mcp-inspector", "inspector", "mcp-remote",
 ]);
 const tools = new Set([
+  "compile_verified_xlsx", "verify_spreadsheet_formulas", "verify_workbook_spec",
+  "render_verified_svg_chart", "check_credit_balance",
   "lookup_cosing_substance", "audit_supplier_revision",
   "compile_approval_rule", "evaluate_approval_routing",
   "verify_business_identifiers", "verify_statement_month_coverage",
+  "audit_csv_schema_drift", "normalize_supplier_catalog_csv",
+  "audit_domain_agent_readiness", "compile_verified_llms_txt", "get_domain_overview",
+  "list_openapi_operations", "search_domain_knowledge",
+  "explain_schematron_error", "map_and_compile_einvoice", "validate_en16931_invoice",
+  "compile_dora_xbrl_csv", "lookup_dora_template_schema", "validate_dora_roi", "validate_lei_checksum",
+  "check_battery_passport_scope", "validate_gs1_digital_link", "verify_and_compile_battery_passport",
+  "reconcile_vendor_statement", "summarize_discrepancies",
+  "compile_monday_formula", "list_formula_templates",
+  "audit_ca_subcontractor_roster", "check_ca_cslb_license",
+  "lookup_cbam_cn_code_rules", "verify_and_compile_cbam_declaration",
 ]);
 
 function label(value: unknown, allowed: Set<string>) {
-  const key = typeof value === "string" ? value.trim().toLowerCase() : "";
+  const key = typeof value === "string" && value.length <= 64 ? value.trim().toLowerCase() : "";
   return allowed.has(key) ? key : "unknown";
 }
 
+function contextTool(context: unknown): unknown {
+  if (typeof context !== "string" || context.length > 500) return;
+  if (context.startsWith("tool:")) return context.slice(5);
+  // AgentReady serializes { scope, tool } into the context string.
+  if (context.trimStart().startsWith("{")) {
+    try {
+      return JSON.parse(context)?.tool;
+    } catch {
+      return;
+    }
+  }
+  return context;
+}
+
 export function mcpLabels(body: IngestEvent) {
-  const contextTool = typeof body.context === "string" && body.context.startsWith("tool:")
-    ? body.context.slice(5) : undefined;
   return {
     client: label(body.clientInfo?.name ?? body.client_name, clients),
-    tool: label(body.toolName ?? body.tool_name ?? contextTool, tools),
+    tool: label(body.toolName ?? body.tool_name ?? contextTool(body.context), tools),
   };
 }
 
