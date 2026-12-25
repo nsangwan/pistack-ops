@@ -28,6 +28,10 @@ All `POST /v1/resolve` actions require `Authorization: Bearer <OPS_ADMIN_TOKEN>`
 
 The cutoff day itself is preserved. Omitting `beforeDay` deletes **all dates** for that app and stage across human, bot and internal traffic. Verify the selected range contains only artifacts first. Older untagged test hits may share a daily row with real hits. The response reports `deletedRows` as the number of aggregate rows removed.
 
+To close a fixed error group, send `{"app":"clearcbam","fingerprint":"<fingerprint>"}` to the same endpoint after checking the latest occurrence against the deployment time. A recurrence reopens the group.
+
+To reclassify a verified historical checkout sweep, send `app` and `checkoutSweep`, a sorted array of 3–50 unique UTC receipt timestamps in ISO millisecond format from recent funnel. Only use this after checking the source traffic. All human upgrades on that completed UTC day must match the supplied timestamps within five seconds, one direct hit per distinct checkout plan. A mismatch or replay returns 409. A successful request returns `moved` and preserves the events as bot hits.
+
 ## Recent funnel
 
 GET /v1/recent-funnel?days=2&limit=50&app=clearpo returns `{ sinceDay, events }` newest first, including bots and internal traffic. Omit app for all known apps. The defaults are two UTC calendar days including today (1–30) and 50 events overall (1–200). Each shard prunes events older than this 30-day window on its next funnel write.
@@ -55,7 +59,7 @@ GET either eval route with optional `app`, inclusive ISO `since` and `limit` (1�
 
 Feedback counts exclude addresses ending in `.invalid`, the exact domains `example.com`, `example.org`, `example.net`, the exact local parts `qa`, `test`, `bot`, and notes containing “QA verification”, “Please disregard” or “synthetic test” (case-insensitive). Admin reads still include the original entries.
 
-For new human `upgrade_click` events, three distinct `/checkout/*` paths in any five seconds within one app move all matching clicks to `botHits`, including earlier clicks in the window. Send a consistent opaque `sessionId`, `fingerprint` or `ipHash` (in priority order) when forwarding. Ops otherwise uses CF-Connecting-IP when available, ignoring the shared cross-zone Worker address. An alarm finalizes pending counts and removes app-scoped hashes after the five-second window. Events without an identifier and historical aggregates remain unchanged.
+For new human `upgrade_click` events, three distinct `/checkout/*` paths in any five seconds within one app move all matching clicks to `botHits`, including earlier clicks in the window. Send a consistent opaque `sessionId`, `fingerprint`, `ipHash` or `visitorHash` (in priority order) when forwarding. Without these, direct Polar redirects with matching `checkout_polar_<plan>` context share a five-second window across IPs within the app. This can include simultaneous anonymous buyers. Other clicks use CF-Connecting-IP when available, ignoring the shared cross-zone Worker address. Explicit curl, wget, python-requests and HTTPie user agents count as bots on checkout even if the sender sets `isBot: false`. An alarm finalizes pending counts and removes app-scoped hashes after the five-second window. Other unidentified clicks and historical aggregates remain unchanged by ingestion.
 
 Per-app `mcpSummary` groups non-bot, non-internal calls by client and tool. Send `clientInfo.name` or `client_name` and `toolName` or `tool_name`. Existing exact `tool:<name>` context labels also work. Only names in src/hygiene.ts are counted by name. All other values and missing historical dimensions appear as `unknown`. Never send arguments, documents or credentials.
 

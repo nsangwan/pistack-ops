@@ -872,3 +872,76 @@ it("isolates checkout IPs and never treats a shared Worker placeholder as a visi
   expect(digest).toMatchObject({ humanFunnel: { upgrade_click: 3 }, botHits: 3 });
   expect(JSON.stringify(digest)).not.toContain("192.0.2.9");
 });
+
+it("catches distributed Polar sweeps while keeping identified and isolated clicks", async () => {
+  const app = "polar-test";
+  const click = (plan: string, n: number, extra = {}) => postEvent("/v1/ingest", {
+    kind: "funnel", app, stage: "upgrade_click", route: "/checkout/" + plan + "?source=pricing",
+    context: "checkout_polar_" + plan, ...extra,
+  }, { "CF-Connecting-IP": "192.0.2." + n, "User-Agent": "Mozilla/5.0 " + n });
+  await click("single", 1);
+  await click("team", 2);
+  await click("solo", 3, { visitorHash: "buyer" });
+  const digest = () => env.OPS_DO.getByName(app).getDigest(app, "2025-01-01");
+  expect((await digest()).humanFunnel.upgrade_click).toBe(3);
+  await click("solo", 2);
+  await click("pack3", 4);
+  expect(await digest()).toMatchObject({ humanFunnel: { upgrade_click: 1 }, botHits: 4 });
+});
+
+it.each(["visitorHash", "anonymous"])("groups %s sweeps but isolates other buyers", async field => {
+  const app = "sweep-" + field.toLowerCase();
+  for (const plan of ["a", "b", "c"]) {
+    for (const buyer of [false, true]) {
+      await postEvent("/v1/event", {
+        app, kind: "funnel", stage: "upgrade_click", route: "/checkout/" + plan,
+        ...(field === "visitorHash" ? { visitorHash: buyer ? plan : "same" }
+          : buyer ? {} : { context: "checkout_polar_" + plan }),
+      }, {
+        "CF-Connecting-IP": field === "visitorHash" ? "192.0.2." + plan.charCodeAt(0) : "2a06:98c0:3600::103",
+        "User-Agent": "Mozilla/5.0",
+      });
+    }
+  }
+  expect(await env.OPS_DO.getByName(app).getDigest(app, "2025-01-01"))
+    .toMatchObject({ humanFunnel: { upgrade_click: 3 }, botHits: 3 });
+});
+
+it("keeps browser retries on one plan and excludes exact-route probes even with isBot false", async () => {
+  const app = "probe-test";
+  for (const ua of ["curl/8.2", "python-requests/2.32", "Mozilla/5.0"]) {
+    for (let i = 0; i < 3; i++) {
+      await postEvent("/v1/event", {
+        app, kind: "funnel", stage: "upgrade_click", route: "/checkout/pro", sessionId: "same", isBot: false,
+      }, { "User-Agent": ua });
+    }
+  }
+  expect(await env.OPS_DO.getByName(app).getDigest(app, "2025-01-01"))
+    .toMatchObject({ humanFunnel: { upgrade_click: 3 }, botHits: 6 });
+});
+
+it("repairs only a complete direct sweep once, retaining bot and internal counts", async () => {
+  const app = "repair-test";
+  const stub = env.OPS_DO.getByName(app);
+  const times = [0, 1, 2, 3].map(s => "2025-12-22T00:00:0" + s + ".000Z");
+  await runInDurableObject(stub, (_, state) => {
+    const sql = state.storage.sql;
+    for (const [i, ts] of times.entries()) {
+      sql.exec("INSERT INTO funnel_events VALUES (?, 'upgrade_click', '[redacted]', 'direct', NULL, 0, 0)", ts);
+      sql.exec("INSERT INTO funnel_daily VALUES ('2025-12-22','upgrade_click',0,?,'direct',1,?)", "/checkout/" + i, ts);
+    }
+    for (const flag of [1, 2]) {
+      sql.exec("INSERT INTO funnel_daily VALUES ('2025-12-22','upgrade_click',?,'/checkout/0','direct',1,?)", flag, times[0]);
+    }
+  });
+  const repair = (checkoutSweep: string[], auth = true) => postEvent("/v1/resolve", { app, checkoutSweep },
+    auth ? { Authorization: "Bearer test-only" } : {});
+  expect((await repair(times, false)).status).toBe(401);
+  expect((await repair([...times, times[0]])).status).toBe(400);
+  expect((await repair(times.slice(1))).status).toBe(409);
+  expect((await stub.getDigest(app, "2025-12-22")).humanFunnel.upgrade_click).toBe(4);
+  expect(await (await repair(times)).json()).toEqual({ ok: true, moved: 4 });
+  expect((await repair(times)).status).toBe(409);
+  expect(await stub.getDigest(app, "2025-12-22")).toMatchObject({ humanFunnel: {}, botHits: 5, internalHits: 1 });
+  expect((await stub.recentFunnel("2025-12-22", 10)).filter(e => e.is_bot)).toHaveLength(4);
+});

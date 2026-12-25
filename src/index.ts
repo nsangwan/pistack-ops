@@ -1,4 +1,4 @@
-import { checkoutActor, finalizeCheckouts, mcpLabels, trackCheckout } from "./hygiene";
+import { checkoutActor, finalizeCheckouts, mcpLabels, repairCheckoutSweep, trackCheckout } from "./hygiene";
 import * as evals from "./evals";
 import { DurableObject } from "cloudflare:workers";
 import { classifyBot, normalizeAppSlug, scrubPii, scrubRoute, sha256Hex, timingSafeMatch } from "./scrub";
@@ -55,6 +55,7 @@ export type IngestEvent = {
   sessionId?: string;
   fingerprint?: string;
   ipHash?: string;
+  visitorHash?: string;
   clientInfo?: { name?: string };
   client_name?: string;
   toolName?: string;
@@ -398,6 +399,10 @@ export class OpsTelemetryDO extends DurableObject<Env> {
     }
     sql.exec("DELETE FROM friction_events WHERE rule_key = ?", ruleKey);
     return { resolved: true };
+  }
+
+  async repairSweep(times: string[]) {
+    return this.ctx.storage.transactionSync(() => repairCheckoutSweep(this.ctx.storage.sql, times));
   }
 
   async clearFunnelStage(stage: string, beforeDay?: string): Promise<number> {
@@ -887,15 +892,17 @@ export default {
       const errorName = scrubPii(body.errorName, 80);
       const rule = scrubPii(body.rule, 80);
       const category = scrubPii(body.category, 60);
-      const isBot = typeof body.isBot === "boolean" ? body.isBot : classifyBot(request.headers.get("User-Agent"));
+      const checkout = body.kind === "funnel" && body.stage === "upgrade_click" && /^\/checkout\/[^/]/.test(route);
+      const ua = request.headers.get("User-Agent");
+      const isBot = (checkout && /^(?:curl|wget|python-requests|httpie)\//i.test(ua ?? ""))
+        || (typeof body.isBot === "boolean" ? body.isBot : classifyBot(ua));
       const fingerprint =
         body.kind === "error" ? await sha256Hex(`${app}::${route}::${errorName}::${message.slice(0, 120)}`) : undefined;
 
       const stub = env.OPS_DO.getByName(app);
       const result = await stub.recordEvent({
         kind: body.kind,
-        actor: body.kind === "funnel" && body.stage === "upgrade_click" && !isBot && !isInternal
-          && /^\/checkout\/[^/]/.test(route) ? await checkoutActor(app, body, request) : undefined,
+        actor: checkout && !isBot && !isInternal ? await checkoutActor(app, body, request, route) : undefined,
         mcp: body.kind === "funnel" && body.stage === "mcp_call" ? mcpLabels(body) : undefined,
         fingerprint,
         route,
@@ -948,6 +955,18 @@ export default {
         return Response.json({ ok: false, error: "Invalid app" }, { status: 400, headers: cors });
       }
       const stub = env.OPS_DO.getByName(app);
+      const times = payload?.checkoutSweep;
+      if (times !== undefined) {
+        if (Object.keys(payload!).length !== 2 || !Array.isArray(times) || times.length < 3 || times.length > 50 ||
+          times.some((ts, i) => typeof ts !== "string" || !Number.isFinite(Date.parse(ts)) ||
+            new Date(ts).toISOString() !== ts || (i > 0 && ts <= times[i - 1])) ||
+          Date.parse(times[times.length - 1]) - Date.parse(times[0]) > 5000 ||
+          times[times.length - 1] >= new Date().toISOString().slice(0, 10)) {
+          return Response.json({ ok: false, error: "Invalid checkout sweep" }, { status: 400, headers: cors });
+        }
+        const moved = await stub.repairSweep(times);
+        return Response.json({ ok: moved > 0, moved }, { status: moved ? 200 : 409, headers: cors });
+      }
       if (clearFunnelStage !== undefined) {
         if (
           typeof clearFunnelStage !== "string" || !clearFunnelStage.trim() || clearFunnelStage.length > 48 ||
