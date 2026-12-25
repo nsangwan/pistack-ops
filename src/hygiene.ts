@@ -7,6 +7,9 @@ const clients = new Set([
   "gemini-cli", "mcp-inspector", "inspector", "mcp-remote",
 ]);
 const tools = new Set([
+  // Discovery and health methods emitted as toolName on mcp_call.
+  "initialize", "tools/list", "resources/list", "prompts/list", "ping",
+
   "compile_verified_xlsx", "verify_spreadsheet_formulas", "verify_workbook_spec",
   "render_verified_svg_chart", "check_credit_balance",
   "lookup_cosing_substance", "audit_supplier_revision",
@@ -22,6 +25,26 @@ const tools = new Set([
   "compile_monday_formula", "list_formula_templates",
   "audit_ca_subcontractor_roster", "check_ca_cslb_license",
   "lookup_cbam_cn_code_rules", "verify_and_compile_cbam_declaration",
+  "classify_prop65_warning", "scan_storefront_prop65", "search_oag_prop65_notices",
+  "calculate_dscr",
+  "verify_batch", "workbench_tool", "draft_action_artifact", "export_csv",
+  "verify_restaurant_invoices", "get_sample_audit", "draft_distributor_claim",
+  "reconcile_shipment", "apply_po_override", "draft_supplier_credit_claim",
+  "level_subcontractor_bids", "apply_bid_scope_override", "draft_subcontractor_rfi",
+  "reconcile_lease_rent_roll", "apply_lease_audit_command",
+  "inspect_catalog_skus", "compare_catalog_exports",
+  "list_sample_estate", "check_redaction_leaks", "reconcile_estate_cash_ledger",
+  "list_sample_draw", "reconcile_draw", "draft_clarification",
+  "sample", "reconcile", "action", // ClearEPR
+  "list_sample_spa", "reconcile_spa",
+  "preflight_check",
+  "check_manifest_rows", "lookup_recall_feed", "normalize_recall_text",
+  "search_osha_inspections", "search_osha_citations", "get_contest_clock",
+  "audit_dd_invoice", "check_fmc_scope", "validate_outbound_nvocc_invoice",
+  "search_tail_transfers", "list_year_two_renewals", "list_47_40_expirations", "lookup_tail_record",
+  "list_new_practices", "get_practice_brief", "list_deactivated_npis",
+  "check_resale_reciprocity", "build_shopify_exemption_mutation", "list_certvault_plans",
+  "triage_ahr_violation", "audit_consistency_redflags", "get_tsp_plans",
 ]);
 
 function label(value: unknown, allowed: Set<string>) {

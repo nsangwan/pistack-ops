@@ -844,12 +844,19 @@ it("accepts portfolio MCP labels only as complete allowlisted names", () => {
     "compile_approval_rule", "verify_business_identifiers", "audit_csv_schema_drift",
     "compile_verified_llms_txt", "map_and_compile_einvoice", "validate_dora_roi",
     "validate_gs1_digital_link", "summarize_discrepancies", "compile_monday_formula",
-    "check_ca_cslb_license", "lookup_cbam_cn_code_rules",
+    "check_ca_cslb_license", "lookup_cbam_cn_code_rules", "list_formula_templates",
+    "classify_prop65_warning", "scan_storefront_prop65", "search_oag_prop65_notices",
+    "calculate_dscr", "verify_batch", "verify_restaurant_invoices", "reconcile_shipment",
+    "level_subcontractor_bids", "reconcile_lease_rent_roll", "inspect_catalog_skus",
+    "list_sample_estate", "reconcile_draw", "action", "reconcile_spa", "preflight_check",
+    "lookup_recall_feed", "get_contest_clock", "audit_dd_invoice", "list_47_40_expirations",
+    "get_practice_brief", "check_resale_reciprocity", "triage_ahr_violation",
   ]) {
     expect(mcpLabels({ ...event, toolName: tool.toUpperCase(), clientInfo: { name: "Claude-Code" } }))
       .toEqual({ client: "claude-code", tool });
   }
   for (const value of [
+    "tools/list/private", "tools/call", "initialize extra", "192.0.2.1",
     "alice.smith", "alice@example.org", "https://example.org", "private_document",
     "compile_verified_xlsx extra", "x".repeat(65), " ".repeat(65) + "cursor",
   ]) {
@@ -884,6 +891,22 @@ it("separates automated pageviews from browsers and programmatic MCP calls", asy
   expect(shard.directPageviews).toEqual({ bot: agents.length + 1, human: 3 });
   expect(digest.totals.humanPageviews - before.totals.humanPageviews).toBe(3);
   expect(shard.mcpSummary).toEqual([{ client: "unknown", tool: "compile_verified_xlsx", count: 1 }]);
+});
+
+it("groups MCP discovery calls without exposing untrusted client or tool data", async () => {
+  const app = "mcp-discovery";
+  const methods = ["initialize", "tools/list", "resources/list", "prompts/list", "ping"];
+  for (const toolName of methods) {
+    await postEvent("/v1/event", { app, kind: "funnel", stage: "mcp_call", isBot: false,
+      clientInfo: { name: "Codex" }, toolName });
+  }
+  await postEvent("/v1/event", { app, kind: "funnel", stage: "mcp_call", isBot: false,
+    clientInfo: { name: "192.0.2.1" }, toolName: "tools/list?email=user@example.org", context: "private prompt" });
+  const digest = (await readDigest(app)).apps.find(d => d.app === app)!;
+  expect(digest.mcpSummary).toEqual([
+    ...methods.map(tool => ({ client: "codex", tool, count: 1 })),
+    { client: "unknown", tool: "unknown", count: 1 },
+  ].sort((a, b) => a.tool.localeCompare(b.tool)));
 });
 
 it("summarizes only allowlisted MCP labels and accounts for missing and legacy dimensions", async () => {
