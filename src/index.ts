@@ -1,7 +1,7 @@
 import { checkoutActor, finalizeCheckouts, mcpLabels, repairCheckoutSweep, trackCheckout } from "./hygiene";
 import * as evals from "./evals";
 import { DurableObject } from "cloudflare:workers";
-import { classifyBot, isAutomatedPageview, normalizeAppSlug, scrubPii, scrubRoute, sha256Hex, timingSafeMatch } from "./scrub";
+import { classifyBot, isAutomatedPageview, isAutomatedUpgrade, normalizeAppSlug, scrubConversionRoute, scrubPii, scrubRoute, sha256Hex, timingSafeMatch } from "./scrub";
 
 declare global {
   interface Env {
@@ -505,7 +505,7 @@ export class OpsTelemetryDO extends DurableObject<Env> {
       const isRun = RUN_STAGES.has(r.stage);
       if (!isRun && !CONVERSION_STAGES.has(r.stage)) continue;
       const counts = isRun ? runs : conversions;
-      const route = scrubRoute(r.route);
+      const route = isRun ? scrubRoute(r.route) : scrubConversionRoute(r.route);
       const key = `${r.stage}\0${route}`;
       const entry = counts.get(key);
       if (entry) {
@@ -885,18 +885,20 @@ export default {
         return Response.json({ ok: true, app }, { status: 202, headers: cors });
       }
 
-      const route = scrubRoute(body.route);
+      const conversion = body.kind === "funnel" && CONVERSION_STAGES.has(body.stage ?? "");
+      const route = conversion ? scrubConversionRoute(body.route) : scrubRoute(body.route);
       const message = scrubPii(body.message, 400);
       const stack = scrubPii(body.stack, 900);
       const context = scrubPii(typeof body.context === "string" ? body.context : undefined, 500);
       const errorName = scrubPii(body.errorName, 80);
       const rule = scrubPii(body.rule, 80);
       const category = scrubPii(body.category, 60);
-      const checkout = body.kind === "funnel" && body.stage === "upgrade_click" && /^\/checkout\/[^/]/.test(route);
+      const upgrade = body.kind === "funnel" && body.stage === "upgrade_click";
+      const checkout = upgrade && /^\/checkout\/[^/]/.test(route);
       const ua = request.headers.get("User-Agent");
       const pageview = body.kind === "funnel" && (!body.stage || body.stage === "pageview");
       const isBot = (pageview && isAutomatedPageview(ua))
-        || (checkout && /^(?:curl|wget|python-requests|httpie)\//i.test(ua ?? ""))
+        || (upgrade && isAutomatedUpgrade(request.headers))
         || (typeof body.isBot === "boolean" ? body.isBot : classifyBot(ua));
       const fingerprint =
         body.kind === "error" ? await sha256Hex(`${app}::${route}::${errorName}::${message.slice(0, 120)}`) : undefined;

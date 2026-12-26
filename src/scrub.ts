@@ -26,6 +26,14 @@ export function scrubRoute(route: string | undefined, maxLen = 120): string {
   return scrubPii(route?.split(/[?#]/, 1)[0].trim(), maxLen) || "/";
 }
 
+export function scrubConversionRoute(route: string | undefined): string {
+  const path = route?.split(/[?#]/, 1)[0].trim() || "/";
+  // Decode for detection only. Keep the original path for normal PII scrubbing.
+  const probe = path.replace(/%([0-9a-f]{2})/gi, (_, hex) => String.fromCharCode(parseInt(hex, 16)));
+  if (/\/:|[{}]|\[(?!REDACTED_(?:EMAIL|KEY|TOKEN|IBAN|NUM)\])[^/\[\]]+\]|<[^/<>]+>|\/\$[\w-]+|\/\*(?:\/|$)/.test(probe)) return "unknown";
+  return scrubRoute(path);
+}
+
 const BOT_UA_RE =
   /bot|crawl|spider|slurp|bingpreview|headless|curl|wget|python-urllib|pistackverifier|uptimerobot|lighthouse|gtmetrix|facebookexternalhit|twitterbot|linkedinbot|claudebot|gptbot|oai-searchbot|perplexitybot/i;
 
@@ -35,6 +43,13 @@ const PAGEVIEW_AUTOMATION_RE =
 
 export function isAutomatedPageview(userAgent: string | null): boolean {
   return PAGEVIEW_AUTOMATION_RE.test(userAgent ?? "");
+}
+
+export function isAutomatedUpgrade(headers: Headers): boolean {
+  const ua = headers.get("User-Agent") ?? "";
+  return BOT_UA_RE.test(ua) || isAutomatedPageview(ua) || /prefetch|prerender/i.test(ua)
+    || ["Sec-Purpose", "Purpose", "X-Moz"].some(name =>
+      /\b(?:prefetch|prerender)\b/i.test(headers.get(name) ?? ""));
 }
 
 export function classifyBot(userAgent: string | null): boolean {

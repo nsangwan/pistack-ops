@@ -1023,3 +1023,50 @@ it("repairs only a complete direct sweep once, retaining bot and internal counts
   expect(await stub.getDigest(app, "2025-12-22")).toMatchObject({ humanFunnel: {}, botHits: 5, internalHits: 1 });
   expect((await stub.recentFunnel("2025-12-22", 10)).filter(e => e.is_bot)).toHaveLength(4);
 });
+
+it("groups conversion templates before checkout tracking and when reading legacy rows", async () => {
+  const app = "checkout-templates";
+  const stub = env.OPS_DO.getByName(app);
+  const routes = ["/checkout/:slug", "/checkout/%3Aslug", "/checkout/[slug]", "/checkout/${plan}", "/checkout/%7Bslug%7D"];
+  for (const route of routes) {
+    const response = await postEvent("/v1/event", {
+      app, kind: "funnel", stage: "upgrade_click", route, sessionId: "one", isBot: false,
+    });
+    expect(response.status).toBe(202);
+  }
+  await runInDurableObject(stub, (_, state) => {
+    const sql = state.storage.sql;
+    expect(sql.exec("SELECT route, count FROM funnel_daily").toArray())
+      .toEqual([{ route: "unknown", count: routes.length }]);
+    sql.exec("INSERT INTO funnel_daily (day,stage,is_bot,route,referrer_host) VALUES (?,?,0,?,'direct')",
+      new Date().toISOString().slice(0, 10), "checkout_paid", "/checkout/:slug?private");
+  });
+  const digest = (await readDigest(app)).apps.find(d => d.app === app)!;
+  expect(digest.botHits).toBe(0);
+  expect(digest.topConversionRoutes).toMatchObject([
+    { stage: "upgrade_click", route: "unknown", count: routes.length },
+    { stage: "checkout_paid", route: "unknown", count: 1 },
+  ]);
+});
+
+it("separates internal and automated upgrades from genuine browser clicks on any route", async () => {
+  const app = "upgrade-hygiene";
+  const browser = "Mozilla/5.0 AppleWebKit/537.36 Chrome/130.0.0.0 Safari/537.36";
+  const click = async (ua: string, headers = {}, route = "/pricing", extra = {}) => {
+    const response = await postEvent("/v1/beacon", {
+      app, kind: "funnel", stage: "upgrade_click", route, ...extra,
+    }, { "User-Agent": ua, ...headers });
+    expect(response.status).toBe(202);
+  };
+  const bots = ["Googlebot/2.1", "Mozilla/5.0 HeadlessChrome/130", "Selenium", "curl/8", "Prefetch", "Prerender"];
+  for (const ua of bots) await click(ua, {}, "/pricing", { isBot: false });
+  await click(browser, { "Sec-Purpose": "prefetch;prerender" }, "/checkout/pro");
+  await click(browser, { Purpose: "prefetch" });
+  await click("curl/8", { "X-PiStack-Internal": "1" });
+  await click(browser, { "X-PiStack-Internal": "1" }, "/checkout/pro");
+  await click(browser, { "Sec-Fetch-Site": "cross-site" }, "/checkout/pro?private");
+  await click(browser, { "Sec-Fetch-Site": "same-site" });
+  const digest = (await readDigest(app)).apps.find(d => d.app === app)!;
+  expect(digest).toMatchObject({ internalHits: 2, botHits: bots.length + 2, humanFunnel: { upgrade_click: 2 } });
+  expect(digest.topConversionRoutes.map(r => r.route).sort()).toEqual(["/checkout/pro", "/pricing"]);
+});
