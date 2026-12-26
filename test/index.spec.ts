@@ -313,7 +313,7 @@ it.each([
   ["own_data_success", "ownDataSuccesses"],
 ] as const)("counts %s only in %s", async (stage, metric) => {
   const { totals, apps } = await readDigest();
-  const event = { app: "agentready", kind: "funnel", stage, isBot: false };
+  const event = { app: "agentready", kind: "funnel", stage, isBot: false, orderId: "order", amountCents: 1200 };
   const funnel = apps.find(a => a.app === event.app)!.humanFunnel;
   expect((await postEvent("/v1/ingest", event)).status).toBe(202);
   const after = await readDigest();
@@ -339,7 +339,7 @@ it("ranks human conversions by stage and route across referrers, excluding runs"
     ["sample_run", "/samples/freshbooks"],
     ["real_run", "/setup"],
   ]) {
-    const event = { app, kind: "funnel", stage, route, referrer, isBot: false };
+    const event = { app, kind: "funnel", stage, route, referrer, isBot: false, orderId: "order", amountCents: 1200 };
     expect((await postEvent("/v1/ingest", event)).status).toBe(202);
   }
   const digest = (await readDigest()).apps.find(a => a.app === app)!;
@@ -499,7 +499,7 @@ it("keeps smoke events out of human totals, referrals, bots and issue queues", a
   const after = await readDigest();
   expect(after.totals).toEqual(before.totals);
   expect(after.apps.find(a => a.app === app)).toEqual({
-    app, mcpSummary: [], directPageviews: { human: 0, bot: 0 }, priceFeedbackCount: 0, internalHits: 12, botHits: 0, humanFunnel: {}, topReferrers: [], openErrors: [], topFriction: [],
+    app, mcpSummary: [], mcpToolCalls: 0, mcpDiscoveryCalls: 0, unverifiedCheckoutEvents: 0, directPageviews: { human: 0, bot: 0 }, priceFeedbackCount: 0, internalHits: 12, botHits: 0, humanFunnel: {}, topReferrers: [], openErrors: [], topFriction: [],
     topConversionRoutes: [], topRunRoutes: [], topPageRoutes: [],
   });
 });
@@ -586,7 +586,7 @@ it("requires admin auth and clears only the requested app and stage before an ex
   const clear = (extra = {}) => postEvent("/v1/resolve", { ...payload, ...extra }, { Authorization: "Bearer test-only" });
   const today = new Date().toISOString().slice(0, 10);
   for (const fields of [{ app, stage }, { app, stage: "pageview" }, { app: "clearcbam", stage }]) {
-    await postEvent("/v1/ingest", { ...fields, kind: "funnel", isBot: false });
+    await postEvent("/v1/ingest", { ...fields, kind: "funnel", isBot: false, orderId: "order", amountCents: 1200 });
   }
   expect((await postEvent("/v1/resolve", payload)).status).toBe(401);
   expect((await clear({ beforeDay: "2026-02-30" })).status).toBe(400);
@@ -594,7 +594,7 @@ it("requires admin auth and clears only the requested app and stage before an ex
   expect(await (await clear({ beforeDay: today })).json()).toMatchObject({ deletedRows: 0 });
   const tomorrow = new Date(Date.now() + 86_400_000).toISOString().slice(0, 10);
   expect(await (await clear({ beforeDay: tomorrow })).json()).toMatchObject({ deletedRows: 1 });
-  await postEvent("/v1/ingest", { app, stage, kind: "funnel", isBot: false });
+  await postEvent("/v1/ingest", { app, stage, kind: "funnel", isBot: false, orderId: "order", amountCents: 1200 });
   expect(await (await clear()).json()).toMatchObject({ resolved: true, deletedRows: 1 });
   const { apps } = await readDigest();
   expect(apps.find(a => a.app === app)?.humanFunnel).toEqual({ pageview: 1 });
@@ -861,8 +861,8 @@ it("accepts portfolio MCP labels only as complete allowlisted names", () => {
     "compile_verified_xlsx extra", "x".repeat(65), " ".repeat(65) + "cursor",
   ]) {
     expect(mcpLabels({ ...event, tool_name: value, client_name: value }))
-      .toEqual({ client: "unknown", tool: "unknown" });
-    expect(mcpLabels({ ...event, context: JSON.stringify({ tool: value }) }).tool).toBe("unknown");
+      .toEqual({ client: "unknown", tool: "other" });
+    expect(mcpLabels({ ...event, context: JSON.stringify({ tool: value }) }).tool).toBe("other");
   }
 });
 
@@ -905,8 +905,8 @@ it("groups MCP discovery calls without exposing untrusted client or tool data", 
   const digest = (await readDigest(app)).apps.find(d => d.app === app)!;
   expect(digest.mcpSummary).toEqual([
     ...methods.map(tool => ({ client: "codex", tool, count: 1 })),
-    { client: "unknown", tool: "unknown", count: 1 },
-  ].sort((a, b) => a.tool.localeCompare(b.tool)));
+    { client: "unknown", tool: "other", count: 1 },
+  ].sort((a, b) => a.client.localeCompare(b.client) || a.tool.localeCompare(b.tool)));
 });
 
 it("summarizes only allowlisted MCP labels and accounts for missing and legacy dimensions", async () => {
@@ -932,7 +932,8 @@ it("summarizes only allowlisted MCP labels and accounts for missing and legacy d
     { client: "cursor", tool: "compile_approval_rule", count: 2 },
     { client: "unknown", tool: "reconcile_vendor_statement", count: 1 },
     { client: "unknown", tool: "audit_domain_agent_readiness", count: 1 },
-    { client: "unknown", tool: "unknown", count: 4 },
+    { client: "unknown", tool: "unknown", count: 2 },
+    { client: "unknown", tool: "other", count: 2 },
   ]));
   expect(JSON.stringify(digest)).not.toMatch(/private|secret/);
 });
@@ -1006,10 +1007,10 @@ it("repairs only a complete direct sweep once, retaining bot and internal counts
     const sql = state.storage.sql;
     for (const [i, ts] of times.entries()) {
       sql.exec("INSERT INTO funnel_events VALUES (?, 'upgrade_click', '[redacted]', 'direct', NULL, 0, 0)", ts);
-      sql.exec("INSERT INTO funnel_daily VALUES ('2025-12-22','upgrade_click',0,?,'direct',1,?)", "/checkout/" + i, ts);
+      sql.exec("INSERT INTO funnel_daily(day,stage,is_bot,route,referrer_host,count,last_seen) VALUES ('2025-12-22','upgrade_click',0,?,'direct',1,?)", "/checkout/" + i, ts);
     }
     for (const flag of [1, 2]) {
-      sql.exec("INSERT INTO funnel_daily VALUES ('2025-12-22','upgrade_click',?,'/checkout/0','direct',1,?)", flag, times[0]);
+      sql.exec("INSERT INTO funnel_daily(day,stage,is_bot,route,referrer_host,count,last_seen) VALUES ('2025-12-22','upgrade_click',?,'/checkout/0','direct',1,?)", flag, times[0]);
     }
   });
   const repair = (checkoutSweep: string[], auth = true) => postEvent("/v1/resolve", { app, checkoutSweep },
@@ -1045,8 +1046,8 @@ it("groups conversion templates before checkout tracking and when reading legacy
   expect(digest.botHits).toBe(0);
   expect(digest.topConversionRoutes).toMatchObject([
     { stage: "upgrade_click", route: "unknown", count: routes.length },
-    { stage: "checkout_paid", route: "unknown", count: 1 },
   ]);
+  expect(digest.unverifiedCheckoutEvents).toBe(1);
 });
 
 it("separates internal and automated upgrades from genuine browser clicks on any route", async () => {
@@ -1069,4 +1070,53 @@ it("separates internal and automated upgrades from genuine browser clicks on any
   const digest = (await readDigest(app)).apps.find(d => d.app === app)!;
   expect(digest).toMatchObject({ internalHits: 2, botHits: bots.length + 2, humanFunnel: { upgrade_click: 2 } });
   expect(digest.topConversionRoutes.map(r => r.route).sort()).toEqual(["/checkout/pro", "/pricing"]);
+});
+
+it("splits legacy, unverified and qualified checkouts without publishing evidence", async () => {
+  const app = "payment-test";
+  const stub = env.OPS_DO.getByName(app);
+  const event = { app, kind: "funnel", stage: "checkout_paid", route: "/api/webhooks/polar", isBot: false };
+  const evidence = { orderId: "private-order", amountCents: 1200 };
+  const before = (await readDigest(app)).totals;
+  await runInDurableObject(stub, (_, state) => {
+    state.storage.sql.exec("INSERT INTO funnel_daily(day,stage,is_bot,route,referrer_host) VALUES (?, 'checkout_paid',0,?,'direct')",
+      new Date().toISOString().slice(0, 10), event.route);
+  });
+  const invalid = [
+    {}, { amountCents: 300 }, { orderId: "only" }, { ...evidence, orderId: " " },
+    { ...evidence, sandbox: true }, { ...evidence, payload: { test: true } },
+    { ...evidence, metadata: { source: "Polar-QA" } }, { ...evidence, synthetic: true },
+    { ...evidence, amount: 0 }, { ...evidence, totalAmountCents: -1 },
+    { ...evidence, metadata: { total_amount_cents: 0 } }, { ...evidence, amountCents: "100oops" },
+    { route: "/" }, { ...evidence, live: false }, { ...evidence, payload: { metadata: { sandbox: true } } },
+  ];
+  for (const extra of invalid) await postEvent("/v1/event", { ...event, ...extra });
+  await postEvent("/v1/event", { ...event, ...evidence }, { "X-PiStack-Internal": "1" });
+  await postEvent("/v1/event", { ...event, ...evidence, isBot: true });
+  await postEvent("/v1/event", { ...event, ...evidence });
+  await postEvent("/v1/event", { ...event, metadata: { order_id: "private-two", total_amount_cents: 990 } });
+  await postEvent("/v1/event", { ...event, payload: { order_id: "private-three", totalAmountCents: 500 } });
+  const { totals, apps } = await readDigest(app);
+  const digest = apps.find(a => a.app === app)!;
+  expect(digest).toMatchObject({ humanFunnel: { checkout_paid: 3 }, internalHits: 1, botHits: 1,
+    unverifiedCheckoutEvents: invalid.length + 1, topConversionRoutes: [{ stage: "checkout_paid", count: 3 }] });
+  expect(totals.paidCheckouts).toBe(before.paidCheckouts + 3);
+  expect(totals.unverifiedCheckoutEvents).toBe(before.unverifiedCheckoutEvents + invalid.length + 1);
+  expect(JSON.stringify(digest)).not.toContain("private");
+  expect((await stub.recentFunnel("2000-01-01", 50)).filter(r => r.stage === "checkout_test")).toHaveLength(invalid.length + 2);
+});
+
+it("partitions MCP totals and app counts using trimmed exact methods", async () => {
+  const app = "mcp-split";
+  const before = (await readDigest(app)).totals;
+  const methods = [" Initialize ", "TOOLS/LIST", "ping", "prompts/list", "resources/list",
+    "resources/templates/list", "notifications/initialized", "unknown", undefined];
+  for (const toolName of [...methods, "compile_verified_xlsx", "tools/list/private"]) {
+    await postEvent("/v1/ingest", { app, kind: "funnel", stage: "mcp_call", isBot: false, toolName });
+  }
+  const { apps, totals } = await readDigest(app);
+  expect(apps.find(a => a.app === app)).toMatchObject({ mcpToolCalls: 2, mcpDiscoveryCalls: methods.length });
+  expect(totals.mcpDiscoveryCalls).toBe(before.mcpDiscoveryCalls + methods.length);
+  expect(totals.mcpToolCalls).toBe(before.mcpToolCalls + 2);
+  expect(totals.mcpToolCalls + totals.mcpDiscoveryCalls).toBe(totals.mcpCalls);
 });

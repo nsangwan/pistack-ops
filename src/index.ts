@@ -1,4 +1,4 @@
-import { checkoutActor, finalizeCheckouts, mcpLabels, repairCheckoutSweep, trackCheckout } from "./hygiene";
+import { checkoutActor, finalizeCheckouts, isDiscovery, mcpLabels, qualifiesPaidCheckout, repairCheckoutSweep, trackCheckout } from "./hygiene";
 import * as evals from "./evals";
 import { DurableObject } from "cloudflare:workers";
 import { classifyBot, isAutomatedPageview, isAutomatedUpgrade, normalizeAppSlug, scrubConversionRoute, scrubPii, scrubRoute, sha256Hex, timingSafeMatch } from "./scrub";
@@ -98,6 +98,7 @@ type FrictionRow = {
 };
 
 type FunnelRow = {
+  qualified_paid: number;
   last_seen: string | null;
   day: string;
   stage: string;
@@ -152,6 +153,9 @@ export type AppDigest = {
   openErrors: ErrorRow[];
   topFriction: FrictionRow[];
   humanFunnel: Record<string, number>;
+  mcpToolCalls: number;
+  mcpDiscoveryCalls: number;
+  unverifiedCheckoutEvents: number;
   mcpSummary: Array<{ client: string; tool: string; count: number }>;
   directPageviews: { human: number; bot: number };
   botHits: number;
@@ -164,6 +168,7 @@ export type AppDigest = {
 
 type StoredEvent = {
   actor?: string;
+  qualifiedPaid?: boolean;
   mcp?: ReturnType<typeof mcpLabels>;
   kind: "error" | "friction" | "funnel";
   fingerprint?: string;
@@ -242,7 +247,11 @@ export class OpsTelemetryDO extends DurableObject<Env> {
       `);
       const sql = this.ctx.storage.sql;
       evals.initEvals(sql);
-      if (!sql.exec("PRAGMA table_info(funnel_daily)").toArray().some(col => col.name === "last_seen")) {
+      const columns = sql.exec("PRAGMA table_info(funnel_daily)").toArray().map(col => col.name);
+      if (!columns.includes("qualified_paid")) {
+        sql.exec("ALTER TABLE funnel_daily ADD COLUMN qualified_paid INTEGER NOT NULL DEFAULT 0");
+      }
+      if (!columns.includes("last_seen")) {
         sql.exec("ALTER TABLE funnel_daily ADD COLUMN last_seen TEXT");
       }
     });
@@ -345,7 +354,8 @@ export class OpsTelemetryDO extends DurableObject<Env> {
     }
 
     // Resolve matches the literal stage in both tables. Redact only on output.
-    const stage = (evt.stage || "pageview").slice(0, 48);
+    const paid = evt.stage === "checkout_paid" && evt.qualifiedPaid === true && !evt.isInternal && !evt.isBot;
+    const stage = evt.stage === "checkout_paid" && !paid ? "checkout_test" : (evt.stage || "pageview").slice(0, 48);
     const refHost = (evt.referrerHost || "direct").slice(0, 80);
     const sql = this.ctx.storage.sql;
     sql.exec(
@@ -360,16 +370,17 @@ export class OpsTelemetryDO extends DurableObject<Env> {
       trackCheckout(sql, evt.actor, now, route, refHost);
     } else {
       sql.exec(
-        `INSERT INTO funnel_daily (day, stage, is_bot, route, referrer_host, count, last_seen)
-         VALUES (?, ?, ?, ?, ?, 1, ?)
+        `INSERT INTO funnel_daily (day, stage, is_bot, route, referrer_host, count, last_seen, qualified_paid)
+         VALUES (?, ?, ?, ?, ?, 1, ?, ?)
          ON CONFLICT(day, stage, is_bot, route, referrer_host) DO UPDATE SET
-           count = funnel_daily.count + 1, last_seen = excluded.last_seen`,
+           count = funnel_daily.count + 1, last_seen = excluded.last_seen,
+           qualified_paid = funnel_daily.qualified_paid + excluded.qualified_paid`,
         day,
         stage,
         evt.isInternal ? 2 : evt.isBot ? 1 : 0,
         route,
         refHost,
-        now
+        now, Number(paid)
       );
     }
     if (evt.mcp && !evt.isInternal && !evt.isBot) {
@@ -425,7 +436,7 @@ export class OpsTelemetryDO extends DurableObject<Env> {
       sinceDay, limit
     ).toArray().map(row => ({
       ts: row.ts,
-      stage: row.stage === "pageview" || RUN_STAGES.has(row.stage) || CONVERSION_STAGES.has(row.stage)
+      stage: row.stage === "pageview" || row.stage === "checkout_test" || RUN_STAGES.has(row.stage) || CONVERSION_STAGES.has(row.stage)
         ? row.stage : "[redacted]",
       route: row.route,
       referrer_host: row.referrer_host,
@@ -461,10 +472,10 @@ export class OpsTelemetryDO extends DurableObject<Env> {
 
     const funnelRows = this.ctx.storage.sql
       .exec<FunnelRow>(
-        `SELECT day, stage, is_bot, route, referrer_host, count, last_seen
+        `SELECT day, stage, is_bot, route, referrer_host, count, last_seen, qualified_paid
          FROM funnel_daily WHERE day >= ?
          UNION ALL
-         SELECT substr(ts,1,10), 'upgrade_click', burst, route, host, 1, ts
+         SELECT substr(ts,1,10), 'upgrade_click', burst, route, host, 1, ts, 0
          FROM checkout_window WHERE ts >= ?`,
         sinceDay, sinceDay
       )
@@ -478,6 +489,7 @@ export class OpsTelemetryDO extends DurableObject<Env> {
     const directPageviews = { human: 0, bot: 0 };
     let botHits = 0;
     let internalHits = 0;
+    let unverifiedCheckoutEvents = 0;
 
     for (const r of funnelRows) {
       if (r.stage === "pageview" && r.referrer_host === "direct" && r.is_bot !== 2) {
@@ -488,6 +500,16 @@ export class OpsTelemetryDO extends DurableObject<Env> {
       } else if (r.is_bot === 1) {
         botHits += r.count;
       } else {
+        if (r.stage === "checkout_test") {
+          unverifiedCheckoutEvents += r.count;
+          continue;
+        }
+        if (r.stage === "checkout_paid") {
+          // Legacy and qualified deliveries can share a daily key.
+          unverifiedCheckoutEvents += r.count - r.qualified_paid;
+          if (!r.qualified_paid) continue;
+          r.count = r.qualified_paid;
+        }
         const stage = scrubPii(r.stage, 48);
         humanFunnel[stage] = (humanFunnel[stage] || 0) + r.count;
         if (r.referrer_host && r.referrer_host !== "direct") {
@@ -540,8 +562,10 @@ export class OpsTelemetryDO extends DurableObject<Env> {
       if (unknown) unknown.count += legacy;
       else mcpSummary.push({ client: "unknown", tool: "unknown", count: legacy });
     }
+    const mcpToolCalls = mcpSummary.reduce((n, row) => n + (isDiscovery(row.tool) ? 0 : row.count), 0);
     return {
-      mcpSummary, directPageviews,
+      mcpToolCalls, mcpDiscoveryCalls: (humanFunnel.mcp_call ?? 0) - mcpToolCalls,
+      unverifiedCheckoutEvents, mcpSummary, directPageviews,
       app, priceFeedbackCount: 0, openErrors, topFriction: publicFriction, humanFunnel, botHits, internalHits, topReferrers,
       topConversionRoutes: rankRoutes(conversions, 12),
       topRunRoutes: rankRoutes(runs, 10),
@@ -663,6 +687,9 @@ function digestTotals(digests: AppDigest[]) {
     sampleRuns: count("sample_run"),
     ownDataSuccesses: count("own_data_success"),
     mcpCalls: count("mcp_call"),
+    mcpToolCalls: digests.reduce((sum, d) => sum + d.mcpToolCalls, 0),
+    mcpDiscoveryCalls: digests.reduce((sum, d) => sum + d.mcpDiscoveryCalls, 0),
+    unverifiedCheckoutEvents: digests.reduce((sum, d) => sum + d.unverifiedCheckoutEvents, 0),
     proofClicks: count("proof_click"),
     leadIntents: count("lead_intent"),
     upgradeClicks: count("upgrade_click"),
@@ -911,6 +938,7 @@ export default {
         fingerprint,
         route,
         stage: body.stage,
+        qualifiedPaid: body.kind === "funnel" && body.stage === "checkout_paid" && qualifiesPaidCheckout(parsed),
         rule,
         category,
         errorName,
@@ -1031,6 +1059,7 @@ export default {
         // Include feedback-only slugs without letting public submissions trigger extra shard RPCs.
         for (const [app, priceFeedbackCount] of counts) {
           digests.push({ app, priceFeedbackCount, openErrors: [], topFriction: [], humanFunnel: {},
+            mcpToolCalls: 0, mcpDiscoveryCalls: 0, unverifiedCheckoutEvents: 0,
             mcpSummary: [], directPageviews: { human: 0, bot: 0 }, botHits: 0, internalHits: 0, topReferrers: [], topConversionRoutes: [], topRunRoutes: [], topPageRoutes: [] });
         }
         const priceFeedback = await isAdmin(request, env)

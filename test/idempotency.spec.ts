@@ -26,7 +26,7 @@ describe("event idempotency", () => {
     }
   });
 
-  const event = { app: "cleardpp", kind: "funnel", stage: "checkout_paid", isBot: false };
+  const event = { app: "cleardpp", kind: "funnel", stage: "checkout_paid", orderId: "order-123", amountCents: 1200, isBot: false };
   const headers = { "Idempotency-Key": "checkout_paid:order-123" };
 
   it("counts a paid checkout once per app across retries and concurrent deliveries", async () => {
@@ -84,7 +84,7 @@ describe("event idempotency", () => {
 
   it("rolls back the key and daily increment if the raw funnel insert fails", async () => {
     const stub = env.OPS_DO.getByName(event.app);
-    const payload = { kind: "funnel" as const, stage: event.stage, route: "/", isBot: false, isInternal: false };
+    const payload = { kind: "funnel" as const, stage: event.stage, qualifiedPaid: true, route: "/", isBot: false, isInternal: false };
     await stub.recordEvent(payload);
     await runInDurableObject(stub, async (instance, state) => {
       state.storage.sql.exec("CREATE UNIQUE INDEX force_failure ON funnel_events(stage)");

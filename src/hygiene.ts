@@ -6,9 +6,17 @@ const clients = new Set([
   "chatgpt", "codex", "codex-mcp-client", "cursor", "vscode", "cline", "windsurf",
   "gemini-cli", "mcp-inspector", "inspector", "mcp-remote",
 ]);
-const tools = new Set([
-  // Discovery and health methods emitted as toolName on mcp_call.
+const discovery = new Set([
+  "resources/templates/list", "notifications/initialized", "unknown",
   "initialize", "tools/list", "resources/list", "prompts/list", "ping",
+]);
+
+export function isDiscovery(tool: string) {
+  return discovery.has(tool.trim().toLowerCase() || "unknown");
+}
+
+const tools = new Set([
+  ...discovery,
 
   "compile_verified_xlsx", "verify_spreadsheet_formulas", "verify_workbook_spec",
   "render_verified_svg_chart", "check_credit_balance",
@@ -67,10 +75,48 @@ function contextTool(context: unknown): unknown {
 }
 
 export function mcpLabels(body: IngestEvent) {
+  const raw = body.toolName ?? body.tool_name ?? contextTool(body.context);
+  const key = typeof raw === "string" ? raw.trim().toLowerCase() : "";
   return {
     client: label(body.clientInfo?.name ?? body.client_name, clients),
-    tool: label(body.toolName ?? body.tool_name ?? contextTool(body.context), tools),
+    tool: !key ? "unknown" : tools.has(key) ? key : "other",
   };
+}
+
+// Inspect evidence transiently. Never persist the order, amount or source.
+export function qualifiesPaidCheckout(body: Record<string, unknown>): boolean {
+  const record = (value: unknown): value is Record<string, unknown> =>
+    !!value && typeof value === "object" && !Array.isArray(value);
+  const payload = record(body.payload) ? body.payload : {};
+  const fields = [body, body.metadata, payload, payload.metadata].filter(record);
+  let order = "";
+  let positive = false;
+  for (const data of fields) {
+    for (const key of ["sandbox", "test", "synthetic", "internal", "isInternal", "isTest", "isSandbox", "isSynthetic"]) {
+      const value = data[key];
+      if (value !== undefined && value !== false && value !== 0 && value !== "false" && value !== "0") return false;
+    }
+    for (const value of [data.source, data.environment]) {
+      if (typeof value === "string" && /(?:^|[^a-z0-9])(sandbox|test|testing|qa|synthetic|internal|smoke|mock|staging|local|dev)(?:$|[^a-z0-9])/i.test(value)) return false;
+    }
+    for (const key of ["live", "livemode", "isLive", "paid"]) {
+      const value = data[key];
+      if (value !== undefined && value !== true && value !== 1 && value !== "true" && value !== "1") return false;
+    }
+    for (const id of [data.orderId, data.order_id]) {
+      if (id === undefined) continue;
+      if (typeof id !== "string" || !id.trim() || (order && order !== id.trim())) return false;
+      order = id.trim();
+    }
+    for (const key of ["amount", "amountCents", "amount_cents", "totalAmountCents", "total_amount_cents", "total_amount", "totalAmount"]) {
+      if (!(key in data)) continue;
+      const amount = data[key];
+      if (typeof amount !== "number" || !Number.isFinite(amount) || amount <= 0) return false;
+      if (/cents$/i.test(key) && !Number.isSafeInteger(amount)) return false;
+      positive = true;
+    }
+  }
+  return !!order && positive;
 }
 
 export async function checkoutActor(app: string, body: IngestEvent, request: Request, route: string) {

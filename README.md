@@ -12,6 +12,10 @@ Each app shares one key space across error, friction and funnel events. For 30 d
 
 In `GET /v1/digest`, `humanToolRuns` counts only `real_run` events. Samples (`sample_run`) and MCP calls (`mcp_call`) appear separately as `sampleRuns` and `mcpCalls`. Only explicit `own_data_success` events increment `ownDataSuccesses`. Apps that send only `real_run` still contribute runs, with no inferred successes.
 
+`paidCheckouts` counts human `checkout_paid` events with a nonblank string `orderId` or `order_id` and a positive numeric amount (for example `amountCents`, `totalAmountCents`, `total_amount_cents` or `amount`). Send these fields at the top level, in `metadata`, or in `payload`. Only send verified live payments. The Worker checks event evidence locally and does not contact Polar. It stores a qualified count without storing the order ID or amount. Send an idempotency key to deduplicate retries.
+
+Missing evidence, conflicting amounts such as a zero total, and sandbox, test or synthetic markers result in `checkout_test`. These events and pre-gate human payment rows appear in `unverifiedCheckoutEvents` per app and overall. Bot and internal events remain exclusively in `botHits` and `internalHits`.
+
 ## Internal traffic
 
 On `POST /v1/ingest`, `POST /v1/event`, or `POST /v1/beacon`, use `?internal=1`, `X-PiStack-Internal: 1`, `X-PiStack-Internal: true`, or JSON `"isInternal": true`. Internal funnel hits appear only in each app's `internalHits` count in `/v1/digest`. The Worker accepts and discards internal errors and friction.
@@ -61,6 +65,8 @@ Feedback counts exclude addresses ending in `.invalid`, the exact domains `examp
 
 For new human `upgrade_click` events, three distinct `/checkout/*` paths in any five seconds within one app move all matching clicks to `botHits`, including earlier clicks in the window. Send a consistent opaque `sessionId`, `fingerprint`, `ipHash` or `visitorHash` (in priority order) when forwarding. Without these, direct Polar redirects with matching `checkout_polar_<plan>` context share a five-second window across IPs within the app. This can include simultaneous anonymous buyers. Other clicks use CF-Connecting-IP when available, ignoring the shared cross-zone Worker address. Explicit curl, wget, python-requests and HTTPie user agents count as bots on checkout even if the sender sets `isBot: false`. An alarm finalizes pending counts and removes app-scoped hashes after the five-second window. Other unidentified clicks and historical aggregates remain unchanged by ingestion.
 
-Per-app `mcpSummary` groups non-bot, non-internal calls by client and tool. Send `clientInfo.name` or `client_name` and `toolName` or `tool_name`. The context string can also be an exact tool name, `tool:<name>`, or a JSON object with a `tool` field. Only names in src/hygiene.ts are counted by name. All other values and missing historical dimensions appear as `unknown`. Never send arguments, documents or credentials.
+Per-app `mcpSummary` groups non-bot, non-internal calls by client and tool. Send `clientInfo.name` or `client_name` and `toolName` or `tool_name`. The context string can also be an exact tool name, `tool:<name>`, or a JSON object with a `tool` field. Only names in src/hygiene.ts are counted by name. Unlisted tool names are grouped as `other`. Missing names, unlisted clients and missing historical dimensions appear as `unknown`. Never send arguments, documents or credentials.
+
+`mcpCalls` remains the sum of `mcpDiscoveryCalls` and `mcpToolCalls`. Both counters also appear per app. Discovery includes `initialize`, `tools/list`, `ping`, `prompts/list`, `resources/list`, `resources/templates/list`, `notifications/initialized` and `unknown` after trimming and lowercasing. All other methods count as tool calls.
 
 Per-app `directPageviews` splits pageviews recorded as `direct` into human and bot counts, excluding internal traffic. Forwarders can omit the original referrer. Ops stores no raw user agents.
